@@ -1,0 +1,13 @@
+import "src/main.act";
+
+defproc main_test()
+{
+    main dut;
+    int<4> received;
+    chp {
+        dut.L!2; dut.R?received; assert(received = 1, "input 2");
+        dut.L!9; dut.R?received; assert(received = 10, "input 9");
+        dut.L!5; dut.R?received; assert(received = 6, "input 5");
+        log("ACT_TEST_PASS")
+    }
+}

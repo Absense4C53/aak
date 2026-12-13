@@ -1,0 +1,9 @@
+interface main_io(chan?(int<4>) L; chan!(int<4>) R);
+
+defproc main(chan?(int<4>) L; chan!(int<4>) R) :> main_io { L -> L, R -> R }
+{
+    int<4> value;
+    chp {
+        *[ L?value; R!(value ^ 3) ]
+    }
+}

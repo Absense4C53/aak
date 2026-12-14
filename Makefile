@@ -9,6 +9,11 @@ endif
 ifneq ($(words $(filter $(FLOW),chp dataflow prs) $(filter $(SYNTH_MODE),ring decomp)),2)
 $(error Set FLOW to chp, dataflow or prs and SYNTH_MODE to ring or decomp)
 endif
+ifneq ($(filter netlist,$(MAKECMDGOALS)),)
+ifeq ($(strip $(NETLIST_TECH)),)
+$(error Set NETLIST_TECH in config.mk or pass it to make netlist as an ACT technology name or an absolute configuration directory)
+endif
+endif
 ifneq ($(filter clean,$(MAKECMDGOALS)),)
 ifneq ($(filter-out clean doctor,$(MAKECMDGOALS)),)
 $(error Run make clean separately from build and test goals)
@@ -184,6 +189,7 @@ $(test_goals): test-%: tests/%.act
 	fi; printf '%s\n' '$*: PASS'
 endif
 
+ifneq ($(strip $(NETLIST_TECH)),)
 netlist: $(out)/design.sp
 	@printf '%s\n' '$<'
 $(out)/design.sp: $(out)/prs-flat.act
@@ -191,5 +197,6 @@ $(out)/design.sp: $(out)/prs-flat.act
 	ACT_PATH="$(map_path)"$(call quote,$(project_path)) prs2net $(act_flags) -T$(call quote,$(NETLIST_TECH)) \
 		-ref=$(PRS_REFINE) $(NETLIST_FLAGS) -p $(call quote,$(PRS_TOP)) -o "$$tmp" "$$(realpath '$(prs_input)')"; \
 	grep -q '^\.subckt ' "$$tmp"; mv -f -- "$$tmp" '$@'
+endif
 
 endif

@@ -28,5 +28,6 @@ PRS_TEMPLATE_TESTS ?= main_prs_test
 SIM_TEST ?= main_test
 PRS_TEST ?= main_prs_test
 
-NETLIST_TECH ?= sky130l
+# Required for make netlist. Use an ACT technology name or an absolute configuration directory.
+NETLIST_TECH ?=
 NETLIST_FLAGS ?=

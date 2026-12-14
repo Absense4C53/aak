@@ -1,5 +1,5 @@
 import globals;
-import "actkit_dut.act";
+import "aak_dut.act";
 
 template<ptype(main_io) DUT>
 defproc main_prs_test()

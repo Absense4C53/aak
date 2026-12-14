@@ -1,7 +1,8 @@
-# Run make doctor, make check, or make test. The build directory is disposable.
 .DEFAULT_GOAL := all
 .SHELLFLAGS := -eu -c
-include config.mk
+aak_makefile := $(lastword $(MAKEFILE_LIST))
+override aak_build_dir := build/aak
+include aak.config.mk
 
 ifeq ($(filter grouped-target,$(.FEATURES)),)
 $(error GNU Make 4.3 or newer is required)
@@ -11,11 +12,11 @@ $(error Set FLOW to chp, dataflow or prs and SYNTH_MODE to ring or decomp)
 endif
 ifneq ($(filter netlist,$(MAKECMDGOALS)),)
 ifeq ($(strip $(NETLIST_TECH)),)
-$(error Set NETLIST_TECH in config.mk or pass it to make netlist as an ACT technology name or an absolute configuration directory)
+$(error Set NETLIST_TECH in aak.config.mk or on the command line. Use an ACT technology name or an absolute configuration directory)
 endif
 endif
 ifneq ($(filter clean,$(MAKECMDGOALS)),)
-ifneq ($(filter-out clean doctor,$(MAKECMDGOALS)),)
+ifneq ($(filter-out clean doctor help,$(MAKECMDGOALS)),)
 $(error Run make clean separately from build and test goals)
 endif
 endif
@@ -37,12 +38,29 @@ test_goals := $(addprefix test-,$(tests))
 chp_goals := $(addprefix test-,$(chp_tests))
 prs_goals := $(addprefix test-,$(prs_tests))
 
-.PHONY: all doctor check sim dflow synth sim-prs test netlist clean $(test_goals)
+.PHONY: all help doctor check sim dflow synth sim-prs test netlist clean $(test_goals)
 all: test
 sim: test-$(SIM_TEST)
 sim-prs: test-$(PRS_TEST)
 test: $(test_goals)
 	@test -n '$(tests)' || { echo 'No tests matching tests/*_test.act' >&2; exit 1; }
+
+help:
+	@printf '%s\n' \
+		'AAK requires GNU Make 4.3 or newer and an ACT installation for circuit builds.' \
+		'Run make -f $(aak_makefile) <target> from the project directory.' \
+		'  doctor           Check the ACT toolchain and ACT_HOME' \
+		'  check            Parse and elaborate the selected ACT design' \
+		'  sim              Run the selected behavioral simulation' \
+		'  dflow            Map ACT Dataflow to CHP' \
+		'  synth            Synthesize the design to PRS' \
+		'  sim-prs          Run the selected PRS simulation' \
+		'  test             Run all discovered tests (default)' \
+		'  test-<name>      Run tests/<name>.act' \
+		'  netlist          Generate a SPICE netlist for NETLIST_TECH' \
+		'  clean            Remove $(aak_build_dir)/' \
+		'Edit aak.config.mk to choose the design, tests, and build options.' \
+		'Example command   make -f $(aak_makefile) netlist NETLIST_TECH=sky130l'
 
 doctor:
 	@test -d "$(ACT_HOME)/act" && test -n "$(ACT_HOME)" || { echo 'Set ACT_HOME to an installed ACT toolchain' >&2; exit 1; }
@@ -52,9 +70,9 @@ doctor:
 	@if test -f "$(ACT_HOME)/actflow_git_rev"; then cat "$(ACT_HOME)/actflow_git_rev"; fi
 
 clean:
-	rm -rf -- build
+	rm -rf -- '$(aak_build_dir)'
 
-ifneq ($(filter-out clean doctor,$(or $(MAKECMDGOALS),all)),)
+ifneq ($(filter-out clean doctor help,$(or $(MAKECMDGOALS),all)),)
 
 # Keep incompatible tool, configuration and command-line variants apart.
 key_vars := SOURCE TOP FLOW SYNTH_MODE CHANNEL DECOMP_TOP PRS_TOP PRS_REFINE \
@@ -74,7 +92,7 @@ key := $(shell PATH=$(call quote,$(tool_path)); export PATH; \
 ifeq ($(key),)
 $(error Unable to fingerprint the ACT build configuration)
 endif
-out := $(abspath build/$(key))
+out := $(abspath $(aak_build_dir)/$(key))
 deps := $(out)/source.d
 mapped := $(out)/dflow/current/map
 mapped_name := $(basename $(notdir $(source)))
@@ -90,7 +108,7 @@ prs_input := $(if $(filter prs,$(FLOW)),$(source),$(ring)/design.act)
 design_products := $(if $(filter prs,$(FLOW)),$(deps),$(ring_outputs))
 
 # adepend reports transitive imports. Empty rules let it rescan a removed import.
-$(deps): $(source) Makefile config.mk $(ACT_CONFIGS) $(CONFIG_DEPS)
+$(deps): $(source) $(aak_makefile) aak.config.mk $(ACT_CONFIGS) $(CONFIG_DEPS)
 	@mkdir -p '$(@D)'; tmp=$$(mktemp '$@.XXXXXX'); \
 	trap 'rm -f -- "$$tmp" "$$tmp.imports" "$$tmp.config"' EXIT; \
 	ACT_PATH=$(call quote,$(project_path)) adepend $(act_flags) -Vconfig '$(source)' \
@@ -166,11 +184,11 @@ $(test_goals): test-%: tests/%.act
 	export ACT_PATH="$$work:$(map_path)"$(call quote,$(project_path)); \
 	printf 'string level.default "%s"\n' "$$model" > sim.conf; \
 	if test "$$model" = prs; then \
-		printf 'import "%s";\n' "$$(realpath '$(prs_input)')" > actkit_dut.act; \
+		printf 'import "%s";\n' "$$(realpath '$(prs_input)')" > aak_dut.act; \
 		harness='$*<>'; \
 		if test -n '$(filter $*,$(PRS_TEMPLATE_TESTS))'; then \
-			printf 'import "%s";\ndefproc actkit_test() { %s<@%s> bench; }\n' "$$input" '$*' $(call quote,$(PRS_TOP)) > top.act; \
-			input=top.act; top=actkit_test; \
+			printf 'import "%s";\ndefproc aak_test() { %s<@%s> bench; }\n' "$$input" '$*' $(call quote,$(PRS_TOP)) > top.act; \
+			input=top.act; top=aak_test; \
 			harness=$(call quote,$*<@$(PRS_TOP)$(if $(findstring <,$(PRS_TOP)),,<>)>); \
 		fi; \
 		printf 'string_table level.types.chp "%s"\n' "$$harness" >> sim.conf; \
@@ -185,7 +203,7 @@ $(test_goals): test-%: tests/%.act
 	if test "$$status" -ne 0; then printf '%s: simulator status %s\n' '$*' "$$status" >&2; fi; \
 	if test "$$status" -ne 0 || grep -Eq 'ASSERTION failed:|Execution aborted\.|substituting .* model|add-dflow-inst' sim.log \
 		|| ! grep -Eq '^\[[[:space:]]*[0-9]+\][[:space:]]+<[^>]*>[[:space:]]+ACT_TEST_PASS[[:space:]]*$$' sim.log; then \
-		echo '$*: FAIL (see build/$(key)/tests/$*/current/sim.log)' >&2; exit 1; \
+		echo '$*: FAIL (see $(aak_build_dir)/$(key)/tests/$*/current/sim.log)' >&2; exit 1; \
 	fi; printf '%s\n' '$*: PASS'
 endif
 

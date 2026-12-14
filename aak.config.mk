@@ -21,13 +21,13 @@ DFLOW_FLAGS ?=
 SIM_FLAGS ?=
 SIM_TIMEOUT ?= 30s
 # tests/*_test.act use the filename stem as their top and log("ACT_TEST_PASS").
-# *_prs_test.act can import the lowered design through "actkit_dut.act".
+# *_prs_test.act can import the lowered design through "aak_dut.act".
 # List PRS tests that take the actual DUT as an ACT ptype template argument.
 # A matching tests/<name>.sim can supply native actsim commands.
 PRS_TEMPLATE_TESTS ?= main_prs_test
 SIM_TEST ?= main_test
 PRS_TEST ?= main_prs_test
 
-# Required for make netlist. Use an ACT technology name or an absolute configuration directory.
+# Required for netlist. Use an ACT technology name or an absolute configuration directory.
 NETLIST_TECH ?=
 NETLIST_FLAGS ?=

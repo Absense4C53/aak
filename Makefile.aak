@@ -47,7 +47,6 @@ test: $(test_goals)
 
 help:
 	@printf '%s\n' \
-		'AAK requires GNU Make 4.3 or newer and an ACT installation for circuit builds.' \
 		'Run make -f $(aak_makefile) <target> from the project directory.' \
 		'  doctor           Check the ACT toolchain and ACT_HOME' \
 		'  check            Parse and elaborate the selected ACT design' \

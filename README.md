@@ -1,11 +1,11 @@
-# AAK (Absense's ACT Kit)
+# AAK (\_Absense's ACT Kit)
 
 An independently maintained GNU Make-based project template for ACT.
 
 ## Quick start
 
-Use Linux, GNU Make 4.3 or newer, and an installed ACT toolchain. Set
-`ACT_HOME` to your ACT installation directory. [ACT installation guide](https://avlsi.csl.yale.edu/act/doku.php?id=install)
+AAK requires a Linux environment, GNU Make 4.3 or later, and the ACT toolchain.
+Set `ACT_HOME` to the ACT installation directory. [ACT installation guide](https://avlsi.csl.yale.edu/act/doku.php?id=install)
 
 ~~~sh
 export ACT_HOME=/path/to/act-install
@@ -13,32 +13,34 @@ make -f Makefile.aak doctor
 make -f Makefile.aak -j4 check test
 ~~~
 
-The example reports `main_test: PASS` and `main_prs_test: PASS` after the CHP
-and synthesized PRS simulations. Run `make -f Makefile.aak help` for the
-available targets.
+The example runs a CHP test and a post-synthesis PRS test. A successful run
+prints `main_test: PASS` and `main_prs_test: PASS`. Use `make -f Makefile.aak help`
+to list the available targets.
 
 ## Your design
 
-Set `SOURCE`, `TOP`, and `FLOW` in `aak.config.mk`. Use ACT imports to connect
-source files. Place tests in `tests/`, name them `<name>_test.act`, and give
-each test a top-level process matching the filename stem. Call
-`log("ACT_TEST_PASS")` after checking the expected results. PRS tests use
-`<name>_prs_test.act` and can import the selected implementation through
-`aak_dut.act`.
+Set `SOURCE`, `TOP`, and `FLOW` in `aak.config.mk`. Use ACT `import` statements
+to load additional source files.
 
-To export a SPICE netlist, specify an installed ACT technology name or the
-absolute path to its ACT configuration directory.
+Put tests in `tests/` and name them `<name>_test.act`. Give each test's
+top-level process the same name as the file, omitting the `.act` extension.
+Call `log("ACT_TEST_PASS")` after checking the expected results. For PRS
+tests, use `<name>_prs_test.act`. These tests can import `aak_dut.act` to
+load the selected implementation.
+
+To generate a SPICE netlist, set `NETLIST_TECH` to the name of an installed ACT
+technology or the absolute path to an ACT technology configuration directory.
 
 ~~~sh
 make -f Makefile.aak netlist NETLIST_TECH=sky130l
 ~~~
 
-Builds and simulation logs go under `build/aak/`. Remove them with
-`make -f Makefile.aak clean`.
+AAK writes build outputs and simulation logs to `build/aak/`. Run
+`make -f Makefile.aak clean` to remove that directory.
 
-## Use from your own Makefile
+## Use AAK with an existing Makefile
 
-Add a target that calls AAK from your project directory.
+Add this target to your project's Makefile.
 
 ~~~makefile
 .PHONY: aak-test
@@ -46,7 +48,13 @@ aak-test:
 	$(MAKE) -f Makefile.aak test
 ~~~
 
+## Acknowledgments
+
+This project was developed with assistance from OpenAI Codex.
+
 ## License
 
-AAK is licensed under MIT. The ACT toolchain and its libraries are distributed
-under their respective licenses. [License text](LICENSE)
+AAK is available under the MIT License. [MIT license text](LICENSE)
+
+The ACT toolchain and its libraries are subject to their respective upstream
+licenses.

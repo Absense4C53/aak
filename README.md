@@ -45,3 +45,8 @@ Add a target that calls AAK from your project directory.
 aak-test:
 	$(MAKE) -f Makefile.aak test
 ~~~
+
+## License
+
+AAK is licensed under MIT. The ACT toolchain and its libraries are distributed
+under their respective licenses. [License text](LICENSE)

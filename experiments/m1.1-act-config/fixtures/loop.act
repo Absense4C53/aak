@@ -1,0 +1,10 @@
+defproc loop_small() {
+  pint i; i=0;
+  *[ i < 3 -> i=i+1; ]
+  chp { log("M11_CHP") }
+}
+defproc loop_large() {
+  pint i; i=0;
+  *[ i < 12 -> i=i+1; ]
+  chp { log("M11_CHP") }
+}

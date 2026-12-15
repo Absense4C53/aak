@@ -1,0 +1,1 @@
+defproc beta(bool? a; bool! b) { prs { a <10,flavb> => b- } chp { log("M11_beta") } }

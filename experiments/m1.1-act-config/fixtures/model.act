@@ -1,0 +1,3 @@
+defproc aa() { chp { log("M11_AA") } }
+defproc bb() { chp { log("M11_BB") } }
+defproc model() { aa a; bb b; chp { log("M11_TOP") } }

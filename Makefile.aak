@@ -38,6 +38,11 @@ test_goals := $(addprefix test-,$(tests))
 chp_goals := $(addprefix test-,$(chp_tests))
 prs_goals := $(addprefix test-,$(prs_tests))
 
+unknown_tests := $(filter-out $(test_goals),$(filter test-%,$(MAKECMDGOALS)))
+ifneq ($(unknown_tests),)
+$(error Unknown test target: $(unknown_tests))
+endif
+
 .PHONY: all help doctor check sim dflow synth sim-prs test netlist clean $(test_goals)
 all: test
 sim: test-$(SIM_TEST)
@@ -94,6 +99,7 @@ key_vars := SOURCE TOP FLOW SYNTH_MODE CHANNEL DECOMP_TOP PRS_TOP PRS_REFINE \
 	DFLOW_FLAGS NETLIST_TECH NETLIST_FLAGS
 key := $(shell PATH=$(call quote,$(tool_path)); export PATH; \
 	{ printf '%s\n' $(foreach var,$(key_vars),$(call quote,$(var)=$($(var)))) $(call quote,$(project_path)); \
+	  sha256sum < $(call quote,$(aak_makefile)); \
 	  for tool in adepend actflat actsim synth2 dflowmap prs2net yosys abc; do \
 		if path=$$(command -v "$$tool"); then stat -Lc '%n %s %y %z' "$$path"; fi; \
 	  done; \

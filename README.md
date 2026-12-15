@@ -1,21 +1,46 @@
 # AAK (\_Absense's ACT Kit)
 
-An independently maintained GNU Make-based project template for ACT.
+An independently maintained ACT project tool with an embedded GNU Make backend.
 
 ## Quick start
 
 AAK requires a Linux environment, GNU Make 4.3 or later, and the ACT toolchain.
 Set `ACT_HOME` to the ACT installation directory. [ACT installation guide](https://avlsi.csl.yale.edu/act/doku.php?id=install)
 
+Build the candidate CLI from this checkout with Go 1.17 or later. The following
+command builds for Linux amd64.
+
 ~~~sh
-export ACT_HOME=/path/to/act-install
-make -f Makefile.aak doctor
-make -f Makefile.aak -j4 check test
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/aak .
 ~~~
 
-The example runs a CHP test and a post-synthesis PRS test. A successful run
-prints `main_test: PASS` and `main_prs_test: PASS`. Use `make -f Makefile.aak help`
-to list the available targets.
+Put the resulting executable on `PATH` or invoke it by its absolute path.
+
+~~~sh
+export ACT_HOME=/path/to/act-install
+aak --project-dir ./example init
+aak --project-dir ./example doctor
+aak --project-dir ./example check
+aak --project-dir ./example test
+aak --project-dir ./example test main_test
+~~~
+
+The example project includes a CHP test and a post-synthesis PRS test.
+`aak --help` lists the commands and `aak --version` prints the embedded backend's
+SHA-256 alongside the CLI version. The generated project needs only its ACT
+files and `aak.config.mk`.
+
+Pass `--project-dir DIR` before the command. Relative values resolve from the
+caller's current directory, which is also the default project directory.
+AAK runs Make in the resolved project root. Make reads `aak.config.mk` there
+and applies the existing project-relative path rules. Use projects whose
+Make configuration you trust, since GNU Make evaluates the file as code.
+
+AAK releases the embedded rules under
+`${XDG_CACHE_HOME:-$HOME/.cache}/aak/backend/<sha256>/Makefile.aak`.
+Use absolute paths with ordinary filename characters for the project and cache
+directories, and avoid whitespace, Make metacharacters, and colons in build
+paths. To use another cache directory, set `XDG_CACHE_HOME`.
 
 ## Your design
 
@@ -31,12 +56,12 @@ load the selected implementation.
 To generate a SPICE netlist, set `NETLIST_TECH` to the name of an installed ACT
 technology or the absolute path to an ACT technology configuration directory.
 
-~~~sh
-make -f Makefile.aak netlist NETLIST_TECH=sky130l
-~~~
+For example, set `NETLIST_TECH = sky130l` in `aak.config.mk` and run `aak netlist`.
 
-AAK writes build outputs and simulation logs to `build/aak/`. Run
-`make -f Makefile.aak clean` to remove that directory.
+AAK writes build outputs and simulation logs to `build/aak/`. Run `aak clean` to
+remove that directory. `SIM_TIMEOUT` configures the existing Make simulation
+timeout. Apply an external file size limit when testing simulations with
+potentially large output.
 
 ### ACT configuration
 
@@ -66,7 +91,7 @@ Add this target to your project's Makefile.
 ~~~makefile
 .PHONY: aak-test
 aak-test:
-	$(MAKE) -f Makefile.aak test
+	aak --project-dir "$(CURDIR)" test
 ~~~
 
 ## Acknowledgments

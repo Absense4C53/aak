@@ -72,6 +72,18 @@ func verifyBackend(file string, data []byte) (string, error) {
 
 func initProject(project string) (err error) {
 	files := []string{".gitignore", "src/main.act", "tests/main_test.act", "tests/main_prs_test.act", "aak.config.mk"}
+	var missingDirs []string
+	for _, subdir := range []string{"src", "tests"} {
+		dir := filepath.Join(project, subdir)
+		info, err := os.Lstat(dir)
+		if os.IsNotExist(err) {
+			missingDirs = append(missingDirs, dir)
+		} else if err != nil {
+			return err
+		} else if !info.IsDir() {
+			return fmt.Errorf("template directory %q must be a real directory", dir)
+		}
+	}
 	for _, name := range files {
 		dest := filepath.Join(project, name)
 		if _, err := os.Lstat(dest); err == nil {
@@ -80,17 +92,9 @@ func initProject(project string) (err error) {
 			return err
 		}
 	}
-	for _, subdir := range []string{"src", "tests"} {
-		dir := filepath.Join(project, subdir)
-		if err := os.Mkdir(dir, 0755); err != nil && !os.IsExist(err) {
+	for _, dir := range missingDirs {
+		if err := os.Mkdir(dir, 0755); err != nil {
 			return err
-		}
-		info, err := os.Lstat(dir)
-		if err != nil {
-			return err
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("template directory %q must be a real directory", dir)
 		}
 	}
 

@@ -78,6 +78,16 @@ func TestProjectDir(t *testing.T) {
 	if _, err := projectDir(unsafe, false); err == nil {
 		t.Fatal("accepted a project path containing whitespace")
 	}
+	unsafeAlias := filepath.Join(root, "unsafe-alias")
+	if err := os.Symlink(unsafe, unsafeAlias); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := projectDir(filepath.Join(unsafeAlias, "child"), true); err == nil {
+		t.Fatal("accepted init beneath a symlink to an unsupported project path")
+	}
+	if _, err := os.Stat(filepath.Join(unsafe, "child")); !os.IsNotExist(err) {
+		t.Fatalf("rejected path was created: %v", err)
+	}
 }
 
 func TestInitRejectsExistingFiles(t *testing.T) {
@@ -94,6 +104,25 @@ func TestInitRejectsExistingFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(project, "src")); !os.IsNotExist(err) {
 		t.Fatalf("init created files on conflict: %v", err)
+	}
+}
+
+func TestInitRejectsLinkedTemplateDirectory(t *testing.T) {
+	project := t.TempDir()
+	other := t.TempDir()
+	if err := os.Symlink(other, filepath.Join(project, "tests")); err != nil {
+		t.Fatal(err)
+	}
+	status, out := invoke("--project-dir", project, "init")
+	if status == 0 || !strings.Contains(out, "must be a real directory") {
+		t.Fatalf("init: exit %d, output %q", status, out)
+	}
+	if _, err := os.Stat(filepath.Join(project, "src")); !os.IsNotExist(err) {
+		t.Fatalf("rejected init created src: %v", err)
+	}
+	entries, err := os.ReadDir(other)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("linked directory was modified: %v, %v", entries, err)
 	}
 }
 
@@ -193,6 +222,75 @@ echo checked
 	}
 	if status, out := call("check"); status != 2 || !strings.Contains(out, "actflat rejected the input") {
 		t.Fatalf("failing check: exit %d, output %s", status, out)
+	}
+}
+
+func TestCleanBuildPath(t *testing.T) {
+	if _, err := exec.LookPath("make"); err != nil {
+		t.Skip("GNU Make 4.3+ is required")
+	}
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	otherBuild := t.TempDir()
+	foreignAAK := filepath.Join(otherBuild, "aak")
+	if err := os.Mkdir(foreignAAK, 0755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(foreignAAK, "keep")
+	writeTestFile(t, marker, "unrelated\n", 0644)
+
+	for _, kind := range []string{"parent-link", "final-link", "final-file", "directory"} {
+		t.Run(kind, func(t *testing.T) {
+			project := t.TempDir()
+			writeTestFile(t, filepath.Join(project, "aak.config.mk"), "FLOW := chp\nSYNTH_MODE := ring\n", 0644)
+			build := filepath.Join(project, "build")
+			aak := filepath.Join(build, "aak")
+			if kind == "parent-link" {
+				if err := os.Symlink(otherBuild, build); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Mkdir(build, 0755); err != nil {
+					t.Fatal(err)
+				}
+				writeTestFile(t, filepath.Join(build, "unrelated"), "", 0644)
+				switch kind {
+				case "final-link":
+					if err := os.Symlink(foreignAAK, aak); err != nil {
+						t.Fatal(err)
+					}
+				case "final-file":
+					writeTestFile(t, aak, "user data\n", 0644)
+				case "directory":
+					if err := os.Mkdir(aak, 0755); err != nil {
+						t.Fatal(err)
+					}
+					writeTestFile(t, filepath.Join(aak, "product"), "", 0644)
+				}
+			}
+
+			status, out := invoke("--project-dir", project, "clean")
+			if kind == "directory" {
+				if status != 0 {
+					t.Fatalf("clean: exit %d, output %s", status, out)
+				}
+				if _, err := os.Lstat(aak); !os.IsNotExist(err) {
+					t.Fatalf("build/aak survived clean: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(build, "unrelated")); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if status != 2 || !strings.Contains(out, "Build paths must be real directories") {
+					t.Fatalf("unsafe clean: exit %d, output %s", status, out)
+				}
+				if _, err := os.Lstat(aak); err != nil {
+					t.Fatalf("unsafe build path was removed: %v", err)
+				}
+			}
+			if _, err := os.Stat(marker); err != nil {
+				t.Fatalf("foreign build output was removed: %v", err)
+			}
+		})
 	}
 }
 

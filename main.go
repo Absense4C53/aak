@@ -123,15 +123,22 @@ func projectDir(dir string, create bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if create {
-		if !makePath.MatchString(abs) {
-			return "", fmt.Errorf("unsupported project path %q", abs)
-		}
-		if err := os.MkdirAll(abs, 0755); err != nil {
-			return "", err
-		}
+	if create && !makePath.MatchString(abs) {
+		return "", fmt.Errorf("unsupported project path %q", abs)
 	}
 	resolved, err := filepath.EvalSymlinks(abs)
+	if create && os.IsNotExist(err) && filepath.Dir(abs) != abs {
+		// Resolve and validate existing ancestors before creating any children.
+		parent, parentErr := projectDir(filepath.Dir(abs), true)
+		if parentErr != nil {
+			return "", parentErr
+		}
+		path := filepath.Join(parent, filepath.Base(abs))
+		if err := os.Mkdir(path, 0755); err != nil && !os.IsExist(err) {
+			return "", err
+		}
+		resolved, err = filepath.EvalSymlinks(path)
+	}
 	if err != nil {
 		return "", fmt.Errorf("resolve project directory: %w", err)
 	}

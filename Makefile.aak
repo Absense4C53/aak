@@ -21,6 +21,14 @@ $(error Run make clean separately from build and test goals)
 endif
 endif
 
+ifneq ($(filter-out doctor help,$(or $(MAKECMDGOALS),all)),)
+invalid_build_dirs := $(shell for dir in build '$(aak_build_dir)'; do \
+	if test -L "$$dir" || { test -e "$$dir" && ! test -d "$$dir"; }; then printf '%s\n' "$$dir"; fi; done)
+ifneq ($(invalid_build_dirs),)
+$(error Build paths must be real directories: $(invalid_build_dirs))
+endif
+endif
+
 tool_path := $(if $(ACT_HOME),$(ACT_HOME)/bin:)$(PATH)
 export ACT_HOME
 export PATH := $(tool_path)

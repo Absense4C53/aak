@@ -7,8 +7,8 @@ An independently maintained ACT project tool with an embedded GNU Make backend.
 AAK requires a Linux environment, GNU Make 4.3 or later, and the ACT toolchain.
 Set `ACT_HOME` to the ACT installation directory. [ACT installation guide](https://avlsi.csl.yale.edu/act/doku.php?id=install)
 
-Build the candidate CLI from this checkout with Go 1.17 or later. The following
-command builds for Linux amd64.
+The module declares Go 1.17 based on its language and standard library usage.
+Go 1.26.11 has been tested. The following command builds for Linux amd64.
 
 ~~~sh
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/aak .
@@ -59,9 +59,15 @@ technology or the absolute path to an ACT technology configuration directory.
 For example, set `NETLIST_TECH = sky130l` in `aak.config.mk` and run `aak netlist`.
 
 AAK writes build outputs and simulation logs to `build/aak/`. Run `aak clean` to
-remove that directory. `SIM_TIMEOUT` configures the existing Make simulation
-timeout. Apply an external file size limit when testing simulations with
-potentially large output.
+remove that directory. Both `build` and `build/aak` must be real directories if
+present.
+
+Make runs each `actsim` process through `timeout -k 2s`. The generated
+`aak.config.mk` sets `SIM_TIMEOUT ?= 30s`. A value of `0` disables the timer.
+The timer starts at simulation, so synthesis and the overall command can run
+longer. Make writes simulator output directly to `sim.log` and prints the
+entire log. Apply an external file size limit to the process tree and an
+overall deadline when running bounded simulation experiments.
 
 ### ACT configuration
 

@@ -62,12 +62,35 @@ AAK writes build outputs and simulation logs to `build/aak/`. Run `aak clean` to
 remove that directory. Both `build` and `build/aak` must be real directories if
 present.
 
-Make runs each `actsim` process through `timeout -k 2s`. The generated
-`aak.config.mk` sets `SIM_TIMEOUT ?= 30s`. A value of `0` disables the timer.
-The timer starts at simulation, so synthesis and the overall command can run
-longer. Make writes simulator output directly to `sim.log` and prints the
-entire log. Apply an external file size limit to the process tree and an
-overall deadline when running bounded simulation experiments.
+AAK prints one PASS line per successful test. On failure it reports the reason,
+the run's own `sim.log` path and up to the last 4096 bytes of simulator output.
+The log combines simulator stdout and stderr and is capped at 64 MiB
+(67,108,864 bytes) per run. Use `--sim-log-limit BYTES` before the command to
+set a different positive limit. An attempt to write past the limit fails the
+test, including when the log already contains `ACT_TEST_PASS`. Logs from
+separate runs have distinct paths. Use `aak clean` to remove accumulated runs
+when no builds or tests are active.
+
+`SIM_TIMEOUT` in `aak.config.mk` defaults to `30s` and covers each simulator
+invocation. It uses GNU `timeout` duration syntax and sends KILL two seconds
+after TERM if the simulator is still running. A value of `0` disables that
+timer. The separate `--timeout DURATION` option covers the Make invocation,
+including dependency work and synthesis. It defaults to `15m` for
+`sim`, `sim-prs` and `test`. Other Make targets default to no deadline.
+Pass the option before the command, using a Go duration such as `45s` or
+`5m30s`. Set it to `0` to disable the overall deadline.
+
+The CLI uses a Linux process group for each Make invocation. The simulation
+timer runs in foreground mode within that group. On cancellation or a command
+deadline the CLI sends TERM, allows up to 2.5 seconds for shutdown, then sends
+KILL. The CLI also stops remaining group members on Make exit and reaps adopted
+orphans. A simulator failure or log overflow stops the monitored simulator
+through its timer, and remaining members of the group are collected at Make
+exit. If a process outlives its parent and keeps an output pipe open, the
+supervisor bounds the drain wait and fails the invocation. A process that
+actively leaves the group (for example, with `setsid`) may survive. The size
+limit applies to each captured `sim.log`. Build artifacts, other tool-written
+files and accumulated logs across runs have their own disk footprint.
 
 ### ACT configuration
 

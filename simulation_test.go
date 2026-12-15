@@ -1,0 +1,209 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSimulationProtection(t *testing.T) {
+	for _, tool := range []string{"make", "timeout"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(err)
+		}
+	}
+	root := t.TempDir()
+	binary := filepath.Join(root, "aak")
+	if out, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build CLI: %v\n%s", err, out)
+	}
+	project := filepath.Join(root, "project")
+	if err := os.Mkdir(project, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := initProject(project); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(project, "aak.config.mk")
+	config, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, cfg, string(config)+"\nSIM_TIMEOUT = 0.2s\n", 0644)
+	act := filepath.Join(root, "act")
+	if err := os.MkdirAll(filepath.Join(act, "bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(act, "bin", "actsim"), `#!/bin/sh
+set -eu
+pass() { printf '[0] <mock> ACT_TEST_PASS\n'; }
+pad() { head -c "$1" /dev/zero | tr '\000' x; }
+case "$MODE" in
+	exact) pass; pad 103 ;;
+	flood) pass; pad 16384 ;;
+	long) pad 12000; printf '\n'; pass ;;
+	assert) pass; pad 12000; printf 'ASSERTION failed: mock\n' ;;
+	error) pass; printf 'mock failure\n' >&2; exit 7 ;;
+	timer) pass; sleep 5 ;;
+	stubborn) trap '' TERM; pass; exec sleep 15 ;;
+	held)
+		pass
+		sh -c 'trap "" TERM; echo "$$" > "$READY"; exec sleep 15' &
+		while [ ! -s "$READY" ]; do sleep 0.01; done ;;
+	block)
+		pass
+		sh -c 'trap "" TERM; echo "$$" > "$READY"; exec sleep 15' &
+		wait ;;
+esac
+`, 0755)
+
+	makeCommand := func(t *testing.T, mode, limit, ready string, flags ...string) *exec.Cmd {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		t.Cleanup(cancel)
+		args := []string{"--project-dir", project, "--sim-log-limit", limit}
+		args = append(args, flags...)
+		cmd := exec.CommandContext(ctx, binary, append(args, "test", "main_test")...)
+		cmd.Env = append(os.Environ(), "ACT_HOME="+act, "ACT_STD_CMDLINE=", "XDG_CACHE_HOME="+filepath.Join(root, "cache"),
+			"MODE="+mode, "READY="+ready)
+		return cmd
+	}
+	for _, tc := range []struct {
+		name, limit, diagnostic string
+		size                    int64
+	}{
+		{"exact", "128", "", 128},
+		{"flood", "8192", "log size limit exceeded", 8192},
+		{"long", "16384", "", 12026},
+		{"assert", "16384", "simulation reported an error", 12048},
+		{"error", "128", "exit status 7", 38},
+		{"timer", "128", "simulation timed out", 25},
+		{"stubborn", "128", "simulator killed", 25},
+		{"held", "128", "descendants held output open", 25},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ready := filepath.Join(root, "ready-"+tc.name)
+			out, err := makeCommand(t, tc.name, tc.limit, ready).CombinedOutput()
+			if tc.diagnostic == "" {
+				if err != nil || string(out) != "main_test: PASS\n" {
+					t.Fatalf("expected summary: %v, %q", err, out)
+				}
+			} else if err == nil || !bytes.Contains(out, []byte(tc.diagnostic)) ||
+				!bytes.Contains(out, []byte("/sim.log")) || len(out) > diagnosticBytes+1024 ||
+				bytes.Contains(out, []byte("main_test: PASS")) {
+				t.Fatalf("expected bounded failure for %s: %v, %q", tc.name, err, out)
+			}
+			logs, err := filepath.Glob(filepath.Join(project, "build/aak/*/tests/main_test/current/sim.log"))
+			if err != nil || len(logs) != 1 {
+				t.Fatalf("log paths: %v, %v", logs, err)
+			}
+			info, err := os.Stat(logs[0])
+			if err != nil || info.Size() != tc.size {
+				t.Fatalf("log stat: %v, want %d bytes, err %v", info, tc.size, err)
+			}
+			if tc.name == "held" {
+				assertStopped(t, ready)
+			}
+		})
+	}
+
+	// These runs share a project and a test name, but their limits and logs
+	// must remain independent even as both publish the current symlink.
+	t.Run("parallel", func(t *testing.T) {
+		good := makeCommand(t, "long", "16384", "")
+		bad := makeCommand(t, "flood", "64", "")
+		var goodOut bytes.Buffer
+		good.Stdout, good.Stderr = &goodOut, &goodOut
+		if err := good.Start(); err != nil {
+			t.Fatal(err)
+		}
+		badOut, badErr := bad.CombinedOutput()
+		if err := good.Wait(); err != nil || goodOut.String() != "main_test: PASS\n" {
+			t.Fatalf("parallel pass: %v, %s", err, &goodOut)
+		}
+		if badErr == nil || !bytes.Contains(badOut, []byte("log size limit exceeded (64 bytes)")) {
+			t.Fatalf("parallel failure: %v, %s", badErr, badOut)
+		}
+		for _, line := range strings.Split(string(badOut), "\n") {
+			const prefix = "main_test: FAIL (see "
+			if strings.HasPrefix(line, prefix) {
+				info, err := os.Stat(strings.TrimSuffix(strings.TrimPrefix(line, prefix), ")"))
+				if err != nil || info.Size() != 64 {
+					t.Fatalf("immutable log path: %v, %v", info, err)
+				}
+				return
+			}
+		}
+		t.Fatalf("no failure log path in %s", badOut)
+	})
+
+	writeTestFile(t, cfg, string(config)+"\nSIM_TIMEOUT = 0\n", 0644)
+	for _, name := range []string{"deadline", "cancel"} {
+		t.Run(name, func(t *testing.T) {
+			ready := filepath.Join(root, "ready-"+name)
+			if name == "deadline" {
+				out, err := makeCommand(t, "block", "128", ready, "--timeout=1s").CombinedOutput()
+				if err == nil || !bytes.Contains(out, []byte("deadline exceeded")) ||
+					!bytes.Contains(out, []byte("/sim.log")) || bytes.Contains(out, []byte("main_test: PASS")) {
+					t.Fatalf("deadline: %v, %s", err, out)
+				}
+			} else {
+				cmd := makeCommand(t, "block", "128", ready)
+				var out bytes.Buffer
+				cmd.Stdout, cmd.Stderr = &out, &out
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
+				}
+				_, readyErr := waitForFile(ready)
+				signalErr := cmd.Process.Signal(os.Interrupt)
+				if err := cmd.Wait(); err == nil || readyErr != nil || signalErr != nil ||
+					!strings.Contains(out.String(), "canceled") || !strings.Contains(out.String(), "/sim.log") ||
+					strings.Contains(out.String(), "main_test: PASS") {
+					t.Fatalf("cancel: wait %v, ready %v, signal %v, output %s", err, readyErr, signalErr, &out)
+				}
+			}
+			assertStopped(t, ready)
+		})
+	}
+}
+
+func waitForFile(path string) ([]byte, error) {
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
+			return data, nil
+		}
+	}
+	return nil, fmt.Errorf("timed out reading %s", path)
+}
+
+func assertStopped(t *testing.T, ready string) {
+	t.Helper()
+	pid, err := waitForFile(ready)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat := filepath.Join("/proc", strings.TrimSpace(string(pid)), "stat")
+	for end := time.Now().Add(time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(stat); os.IsNotExist(err) {
+			return
+		}
+	}
+	t.Fatalf("descendant %s was not reaped", pid)
+}
+
+func TestSupervisorReapsSilentOrphan(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ready := filepath.Join(t.TempDir(), "pid")
+	cmd := exec.Command("sh", "-c", `sleep 10 </dev/null >/dev/null 2>&1 & echo "$!" > "$1"`, "sh", ready)
+	if err := supervise(ctx, cmd, &bytes.Buffer{}, &bytes.Buffer{}, true); err != nil {
+		t.Fatal(err)
+	}
+	assertStopped(t, ready)
+}

@@ -1,20 +1,24 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
+	"time"
 )
 
 const version = "0.1.0-dev"
 
-const usage = `Usage: aak [--project-dir DIR] <command>
+const usage = `Usage: aak [options] <command>
 
   init               Create an example project
   doctor             Check the ACT toolchain
@@ -28,7 +32,11 @@ const usage = `Usage: aak [--project-dir DIR] <command>
   help, --help       Show this help
   version, --version Show the CLI version and Make backend SHA-256
 
-DIR defaults to the current directory. Build commands read aak.config.mk in DIR.
+  --project-dir DIR       Project directory (default current directory)
+  --timeout DURATION      Make deadline (default 15m for sim and test, 0 otherwise)
+  --sim-log-limit BYTES   Limit per simulation log (default 67108864)
+
+Build commands read aak.config.mk in the project directory.
 `
 
 var (
@@ -37,20 +45,31 @@ var (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "__sim" {
+		os.Exit(runSimulation(os.Args[2:]))
+	}
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
-func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("aak", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() {}
 	dir := flags.String("project-dir", ".", "project directory")
 	showVersion := flags.Bool("version", false, "show version")
+	deadline := flags.Duration("timeout", 0, "Make deadline")
+	logLimit := flags.Int64("sim-log-limit", 64<<20, "simulation log limit in bytes")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(stdout, usage)
 			return 0
 		}
+		return 2
+	}
+	timeoutSet := false
+	flags.Visit(func(f *flag.Flag) { timeoutSet = timeoutSet || f.Name == "timeout" })
+	if *deadline < 0 || *logLimit <= 0 {
+		fmt.Fprintln(stderr, "aak: --timeout must be nonnegative and --sim-log-limit must be positive")
 		return 2
 	}
 
@@ -77,7 +96,17 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				return 0
 			}
 		} else {
-			err = runMake(project, goal, stdin, stdout, stderr)
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			if !timeoutSet && (command == "sim" || command == "sim-prs" || command == "test") {
+				*deadline = 15 * time.Minute
+			}
+			if *deadline > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, *deadline)
+				defer cancel()
+			}
+			err = runMake(ctx, project, goal, *logLimit, stdin, stdout, stderr)
 			if err == nil {
 				return 0
 			}
@@ -155,7 +184,7 @@ func projectDir(dir string, create bool) (string, error) {
 	return resolved, nil
 }
 
-func runMake(project, goal string, stdin io.Reader, stdout, stderr io.Writer) error {
+func runMake(ctx context.Context, project, goal string, logLimit int64, stdin *os.File, stdout, stderr io.Writer) error {
 	config := filepath.Join(project, "aak.config.mk")
 	info, err := os.Stat(config)
 	if err != nil {
@@ -169,20 +198,24 @@ func runMake(project, goal string, stdin io.Reader, stdout, stderr io.Writer) er
 		return fmt.Errorf("release Make backend: %w", err)
 	}
 
-	cmd := exec.Command("make", "-f", backend, "--", goal)
+	cmd := exec.Command("make", "-f", backend,
+		fmt.Sprintf("aak_runner=/proc/%d/exe", os.Getpid()),
+		fmt.Sprintf("aak_log_limit=%d", logLimit), "--", goal)
 	cmd.Dir = project
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
 	// Use only the selected goal and makefile. Inherited Make settings can
 	// otherwise inject options, rules, variable overrides, and jobserver state.
 	cmd.Env = makeEnv(os.Environ())
-	return cmd.Run()
+	return supervise(ctx, cmd, stdout, stderr, true)
 }
 
 func makeEnv(env []string) []string {
 	filtered := make([]string, 0, len(env))
 	for _, entry := range env {
 		switch strings.SplitN(entry, "=", 2)[0] {
-		case "GNUMAKEFLAGS", "MAKEFLAGS", "MFLAGS", "MAKEFILES", "MAKEOVERRIDES", "MAKELEVEL", "PWD":
+		case "GNUMAKEFLAGS", "MAKEFLAGS", "MFLAGS", "MAKEFILES", "MAKEOVERRIDES", "MAKELEVEL", "PWD", "aak_runner", "aak_log_limit":
 			continue
 		}
 		filtered = append(filtered, entry)

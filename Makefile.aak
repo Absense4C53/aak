@@ -3,6 +3,7 @@
 aak_makefile := $(lastword $(MAKEFILE_LIST))
 override aak_build_dir := build/aak
 include aak.config.mk
+SIM_TIMEOUT ?= 30s
 
 ifeq ($(filter grouped-target,$(.FEATURES)),)
 $(error GNU Make 4.3 or newer is required)
@@ -169,7 +170,7 @@ $(out)/checked.act: $(deps)
 # Publish all products together. Generated imports can keep using their
 # original work directory even if another Make publishes a newer result.
 stage = mkdir -p '$(1)'; work=$$(mktemp -d '$(1)/run.XXXXXX'); \
-	trap 'rm -rf -- "$$work" "$$work.link"' EXIT; cd "$$work"
+	trap 'exit 1' HUP INT TERM; trap 'rm -rf -- "$$work" "$$work.link"' EXIT; cd "$$work"
 publish = ln -s "$$(basename -- "$$work")" "$$work.link"; mv -Tf -- "$$work.link" ../current; trap - EXIT
 synth_config = mkdir cache; { $(act_config_includes); \
 	printf 'string synth.expropt.cache.local "%s/cache"\n' "$$work"; } > local.conf
@@ -218,6 +219,9 @@ $(chp_goals): $(map_outputs)
 endif
 
 ifneq ($(test_goals),)
+# The CLI supplies the Go capture helper. Internal direct Make calls use the
+# shell's file size limit (at most 64 MiB with Linux sh or bash block units).
+sim_runner = $(if $(aak_runner),$(aak_runner) __sim $(aak_log_limit) $(call quote,$(SIM_TIMEOUT)),ulimit -f 65536 || return; command timeout -k 2s -- $(call quote,$(SIM_TIMEOUT)))
 $(test_goals): test-%: tests/%.act
 	@$(call stage,$(out)/tests/$*); \
 	model=$(if $(filter $@,$(prs_goals)),prs,chp); input=$(call quote,$(abspath tests/$*.act)); top='$*'; \
@@ -236,15 +240,18 @@ $(test_goals): test-%: tests/%.act
 	{ if test -f '$(CURDIR)/tests/$*.sim'; then cat '$(CURDIR)/tests/$*.sim'; \
 	  elif test "$$model" = prs; then printf '%s\n' 'mode reset' 'set Reset 1' cycle 'mode run' 'set Reset 0' cycle; \
 	  else printf '%s\n' exit-on-warn cycle; fi; printf '\nquit\n'; } > commands; \
-	status=0; \
-	$(call run_act,sim.conf,timeout -k 2s $(call quote,$(SIM_TIMEOUT))) actsim $(ACT_FLAGS) $(SIM_FLAGS) -Wlang_subst:on \
+	status=0; trap 'rm -f -- "$$work.link"' EXIT; \
+	$(call run_act,sim.conf,$(sim_runner)) actsim $(ACT_FLAGS) $(SIM_FLAGS) -Wlang_subst:on \
 		$(if $(filter $@,$(prs_goals)),-ref=$(PRS_REFINE)) "$$input" "$$top" \
-		< commands > sim.log 2>&1 || status=$$?; \
-	cat sim.log; $(publish); \
-	if test "$$status" -ne 0; then printf '%s: simulator status %s\n' '$*' "$$status" >&2; fi; \
+		< commands $(if $(aak_runner),,> sim.log 2>&1) || status=$$?; \
+	$(if $(aak_runner),,\
 	if test "$$status" -ne 0 || grep -Eq 'ASSERTION failed:|Execution aborted\.|substituting .* model|add-dflow-inst' sim.log \
 		|| ! grep -Eq '^\[[[:space:]]*[0-9]+\][[:space:]]+<[^>]*>[[:space:]]+ACT_TEST_PASS[[:space:]]*$$' sim.log; then \
-		echo '$*: FAIL (see $(aak_build_dir)/$(key)/tests/$*/current/sim.log)' >&2; exit 1; \
+		printf '%s: simulator status %s\n' '$*' "$$status" >&2; tail -c 4096 sim.log >&2; status=1; \
+	fi;) \
+	$(publish); \
+	if test "$$status" -ne 0; then \
+		printf '%s: FAIL (see %s/sim.log)\n' '$*' "$$work" >&2; exit 1; \
 	fi; printf '%s\n' '$*: PASS'
 endif
 

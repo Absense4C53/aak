@@ -28,7 +28,7 @@ empty :=
 space := $(empty) $(empty)
 quote = '$(subst ','"'"',$(1))'
 project_path := $(subst $(space),:,$(abspath . $(subst :, ,$(ACT_PATH))))
-act_flags = $(ACT_FLAGS) $(foreach cfg,$(ACT_CONFIGS),-cnf=$(call quote,$(abspath $(cfg))))
+act_config_includes = printf '%s\n' $(foreach cfg,$(ACT_CONFIGS),$(call quote,include "$(abspath $(cfg))"))
 source := $(abspath $(SOURCE))
 
 tests := $(basename $(notdir $(wildcard tests/*_test.act)))
@@ -73,6 +73,21 @@ clean:
 
 ifneq ($(filter-out clean doctor help,$(or $(MAKECMDGOALS),all)),)
 
+ifneq ($(filter -cnf -cnf=%,$(ACT_STD_CMDLINE)),)
+$(error Remove -cnf from ACT_STD_CMDLINE and list project configurations in ACT_CONFIGS)
+endif
+
+# Pass the entry file and optional command prefix. Check the expanded tool arguments.
+run_act = aak_act() { \
+	entry=$$1; tool=$$2; shift 2; \
+	for arg do case "$$arg" in -cnf|-cnf=*) \
+		printf 'AAK: %s received %s in extra arguments. Use ACT_CONFIGS for configuration files.\n' "$$tool" "$$arg" >&2; \
+		return 2;; \
+	esac; done; \
+	if test -n "$$entry"; then set -- "-cnf=$$entry" "$$@"; fi; \
+	command $(2) "$$tool" "$$@"; \
+}; aak_act $(call quote,$(1))
+
 # Keep incompatible tool, configuration and command-line variants apart.
 key_vars := SOURCE TOP FLOW SYNTH_MODE CHANNEL DECOMP_TOP PRS_TOP PRS_REFINE \
 	ACT_HOME ACT_STD_CMDLINE ACT_CONFIGS CONFIG_DEPS ACT_FLAGS SYNTH_FLAGS DECOMP_FLAGS \
@@ -93,6 +108,7 @@ $(error Unable to fingerprint the ACT build configuration)
 endif
 out := $(abspath $(aak_build_dir)/$(key))
 deps := $(out)/source.d
+project_config := $(if $(strip $(ACT_CONFIGS)),$(out)/project.conf)
 mapped := $(out)/dflow/current/map
 mapped_name := $(basename $(notdir $(source)))
 map_outputs := $(addprefix $(mapped)/$(mapped_name),_chp.act _chplib.act .conf .stat)
@@ -106,11 +122,18 @@ ring_input := $(if $(filter decomp,$(SYNTH_MODE)),$(decomp)/design.act,$(chp_inp
 prs_input := $(if $(filter prs,$(FLOW)),$(source),$(ring)/design.act)
 design_products := $(if $(filter prs,$(FLOW)),$(deps),$(ring_outputs))
 
+ifneq ($(project_config),)
+$(project_config): $(aak_makefile)
+	@mkdir -p '$(@D)'; tmp=$$(mktemp '$@.XXXXXX'); trap 'rm -f -- "$$tmp"' EXIT; \
+	$(act_config_includes) >"$$tmp"; mv -f -- "$$tmp" '$@'
+endif
+
 # adepend reports transitive imports. Empty rules let it rescan a removed import.
-$(deps): $(source) $(aak_makefile) aak.config.mk $(ACT_CONFIGS) $(CONFIG_DEPS)
+$(deps): $(source) $(aak_makefile) aak.config.mk $(project_config) $(ACT_CONFIGS) $(CONFIG_DEPS)
 	@mkdir -p '$(@D)'; tmp=$$(mktemp '$@.XXXXXX'); \
 	trap 'rm -f -- "$$tmp" "$$tmp.imports" "$$tmp.config"' EXIT; \
-	ACT_PATH=$(call quote,$(project_path)) adepend $(act_flags) -Vconfig '$(source)' \
+	export ACT_PATH=$(call quote,$(project_path)); \
+	$(call run_act,$(project_config)) adepend $(ACT_FLAGS) -Vconfig '$(source)' \
 		>"$$tmp.imports" 2>"$$tmp.config" || { cat "$$tmp.config" >&2; exit 1; }; \
 	{ sed '1s/^[^:]*://' "$$tmp.imports"; sed -n 's/^<actcore> Read configuration file: //p' "$$tmp.config"; } | \
 		awk -v target='$@' '{ for (i = 1; i <= NF; i++) dep[$$i] = 1 } \
@@ -125,7 +148,8 @@ endif
 check: $(out)/checked.act
 $(out)/checked.act: $(deps)
 	@tmp=$$(mktemp '$@.XXXXXX'); trap 'rm -f -- "$$tmp"' EXIT; \
-	ACT_PATH=$(call quote,$(project_path)) actflat $(act_flags) -p $(call quote,$(TOP)) '$(source)' >"$$tmp"; \
+	export ACT_PATH=$(call quote,$(project_path)); \
+	$(call run_act,$(project_config)) actflat $(ACT_FLAGS) -p $(call quote,$(TOP)) '$(source)' >"$$tmp"; \
 	mv -f -- "$$tmp" '$@'
 
 # Publish all products together. Generated imports can keep using their
@@ -133,7 +157,8 @@ $(out)/checked.act: $(deps)
 stage = mkdir -p '$(1)'; work=$$(mktemp -d '$(1)/run.XXXXXX'); \
 	trap 'rm -rf -- "$$work" "$$work.link"' EXIT; cd "$$work"
 publish = ln -s "$$(basename -- "$$work")" "$$work.link"; mv -Tf -- "$$work.link" ../current; trap - EXIT
-synth_config = mkdir cache; printf 'string synth.expropt.cache.local "%s/cache"\n' "$$work" > local.conf
+synth_config = mkdir cache; { $(act_config_includes); \
+	printf 'string synth.expropt.cache.local "%s/cache"\n' "$$work"; } > local.conf
 map_path = $(if $(filter dataflow,$(FLOW)),$$(realpath '$(mapped)'):)
 
 dflow: $(map_outputs)
@@ -141,14 +166,15 @@ dflow: $(map_outputs)
 $(map_outputs) &: $(deps)
 	@$(call stage,$(out)/dflow); export ACT_PATH=$(call quote,$(project_path)); \
 	ln -s $(call quote,$(source)) $(call quote,$(notdir $(source))); \
-	dflowmap $(act_flags) $(DFLOW_FLAGS) -p $(call quote,$(TOP)) -o map $(call quote,$(notdir $(source))); \
+	$(call run_act,$(project_config)) dflowmap $(ACT_FLAGS) $(DFLOW_FLAGS) \
+		-p $(call quote,$(TOP)) -o map $(call quote,$(notdir $(source))); \
 	test -s 'map/$(mapped_name)_chp.act'; test -s 'map/$(mapped_name)_chplib.act'; \
 	test -f 'map/$(mapped_name).conf'; test -f 'map/$(mapped_name).stat'; $(publish)
 
 $(decomp_outputs) &: $(deps) $(if $(filter dataflow,$(FLOW)),$(map_outputs))
 	@$(call stage,$(out)/decomp); export ACT_PATH="$(map_path)"$(call quote,$(project_path)); \
 	$(synth_config); \
-	synth2 $(act_flags) -cnf=local.conf -F decomp $(DECOMP_FLAGS) -p $(call quote,$(TOP)) \
+	$(call run_act,local.conf) synth2 $(ACT_FLAGS) -F decomp $(DECOMP_FLAGS) -p $(call quote,$(TOP)) \
 		-e "$$work/expressions.act" -o design.act "$$(realpath '$(chp_input)')"; \
 	test -s design.act; test -s expressions.act; $(publish)
 
@@ -157,14 +183,15 @@ synth: $(if $(filter prs,$(FLOW)),$(out)/prs-flat.act,$(design_products))
 $(ring_outputs) &: $(deps) $(if $(filter decomp,$(SYNTH_MODE)),$(decomp_outputs),$(if $(filter dataflow,$(FLOW)),$(map_outputs)))
 	@$(call stage,$(out)/ring); export ACT_PATH="$(map_path)"$(call quote,$(project_path)); \
 	$(synth_config); \
-	synth2 $(act_flags) -cnf=local.conf $(if $(filter decomp,$(SYNTH_MODE)),-ref=1) \
+	$(call run_act,local.conf) synth2 $(ACT_FLAGS) $(if $(filter decomp,$(SYNTH_MODE)),-ref=1) \
 		-F ring -C $(call quote,$(CHANNEL)) $(SYNTH_FLAGS) -p $(call quote,$(if $(filter decomp,$(SYNTH_MODE)),$(DECOMP_TOP),$(TOP))) \
 		-e "$$work/expressions.act" -o design.act "$$(realpath '$(ring_input)')"; \
 	test -s design.act; test -s expressions.act; $(publish)
 
 $(out)/prs-flat.act: $(design_products)
 	@tmp=$$(mktemp '$@.XXXXXX'); trap 'rm -f -- "$$tmp"' EXIT; \
-	ACT_PATH="$(map_path)"$(call quote,$(project_path)) actflat $(act_flags) -ref=$(PRS_REFINE) \
+	export ACT_PATH="$(map_path)"$(call quote,$(project_path)); \
+	$(call run_act,$(project_config)) actflat $(ACT_FLAGS) -ref=$(PRS_REFINE) \
 		-p $(call quote,$(PRS_TOP)) "$$(realpath '$(prs_input)')" >"$$tmp"; \
 	grep -Eq '^[[:space:]]*prs([[:space:]<{]|$$)' "$$tmp" || { echo 'No PRS in the selected DUT and refinement' >&2; exit 1; }; \
 	mv -f -- "$$tmp" '$@'
@@ -181,7 +208,7 @@ $(test_goals): test-%: tests/%.act
 	@$(call stage,$(out)/tests/$*); \
 	model=$(if $(filter $@,$(prs_goals)),prs,chp); input=$(call quote,$(abspath tests/$*.act)); top='$*'; \
 	export ACT_PATH="$$work:$(map_path)"$(call quote,$(project_path)); \
-	printf 'string level.default "%s"\n' "$$model" > sim.conf; \
+	{ $(act_config_includes); printf 'string level.default "%s"\n' "$$model"; } > sim.conf; \
 	if test "$$model" = prs; then \
 		printf 'import "%s";\n' "$$(realpath '$(prs_input)')" > aak_dut.act; \
 		harness='$*<>'; \
@@ -190,13 +217,14 @@ $(test_goals): test-%: tests/%.act
 			input=top.act; top=aak_test; \
 			harness=$(call quote,$*<@$(PRS_TOP)$(if $(findstring <,$(PRS_TOP)),,<>)>); \
 		fi; \
-		printf 'string_table level.types.chp "%s"\n' "$$harness" >> sim.conf; \
+		printf 'string_tablex level.types.chp "%s"\n' "$$harness" >> sim.conf; \
 	fi; \
 	{ if test -f '$(CURDIR)/tests/$*.sim'; then cat '$(CURDIR)/tests/$*.sim'; \
 	  elif test "$$model" = prs; then printf '%s\n' 'mode reset' 'set Reset 1' cycle 'mode run' 'set Reset 0' cycle; \
 	  else printf '%s\n' exit-on-warn cycle; fi; printf '\nquit\n'; } > commands; \
-	status=0; timeout -k 2s $(call quote,$(SIM_TIMEOUT)) actsim $(act_flags) $(SIM_FLAGS) -Wlang_subst:on \
-		$(if $(filter $@,$(prs_goals)),-ref=$(PRS_REFINE)) -cnf=sim.conf "$$input" "$$top" \
+	status=0; \
+	$(call run_act,sim.conf,timeout -k 2s $(call quote,$(SIM_TIMEOUT))) actsim $(ACT_FLAGS) $(SIM_FLAGS) -Wlang_subst:on \
+		$(if $(filter $@,$(prs_goals)),-ref=$(PRS_REFINE)) "$$input" "$$top" \
 		< commands > sim.log 2>&1 || status=$$?; \
 	cat sim.log; $(publish); \
 	if test "$$status" -ne 0; then printf '%s: simulator status %s\n' '$*' "$$status" >&2; fi; \
@@ -211,7 +239,8 @@ netlist: $(out)/design.sp
 	@printf '%s\n' '$<'
 $(out)/design.sp: $(out)/prs-flat.act
 	@tmp=$$(mktemp '$@.XXXXXX'); trap 'rm -f -- "$$tmp"' EXIT; \
-	ACT_PATH="$(map_path)"$(call quote,$(project_path)) prs2net $(act_flags) -T$(call quote,$(NETLIST_TECH)) \
+	export ACT_PATH="$(map_path)"$(call quote,$(project_path)); \
+	$(call run_act,$(project_config)) prs2net $(ACT_FLAGS) -T$(call quote,$(NETLIST_TECH)) \
 		-ref=$(PRS_REFINE) $(NETLIST_FLAGS) -p $(call quote,$(PRS_TOP)) -o "$$tmp" "$$(realpath '$(prs_input)')"; \
 	grep -q '^\.subckt ' "$$tmp"; mv -f -- "$$tmp" '$@'
 endif

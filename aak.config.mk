@@ -13,7 +13,8 @@ DECOMP_TOP ?= decomp_$(TOP)
 PRS_TOP ?= $(if $(filter prs,$(FLOW)),$(TOP),ring_$(if $(filter decomp,$(SYNTH_MODE)),$(DECOMP_TOP),$(TOP)))
 PRS_REFINE ?= $(if $(filter prs,$(FLOW)),0,$(if $(filter decomp,$(SYNTH_MODE)),2,1))
 
-# ACT_CONFIGS lists project .conf files. Add other tool inputs to CONFIG_DEPS.
+# ACT_CONFIGS lists project .conf files in include order.
+# List nested includes and other build inputs in CONFIG_DEPS. Use absolute paths inside .conf includes.
 ACT_CONFIGS ?=
 CONFIG_DEPS ?=
 ACT_FLAGS ?=

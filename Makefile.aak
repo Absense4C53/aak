@@ -107,10 +107,11 @@ run_act = aak_act() { \
 
 # Keep incompatible tool, configuration and command-line variants apart.
 key_vars := SOURCE TOP FLOW SYNTH_MODE CHANNEL DECOMP_TOP PRS_TOP PRS_REFINE \
-	ACT_HOME ACT_STD_CMDLINE ACT_CONFIGS CONFIG_DEPS ACT_FLAGS SYNTH_FLAGS DECOMP_FLAGS \
+	ACT_HOME CAD_HOME ACT_TECH ACT_STD_CMDLINE ACT_CONFIGS CONFIG_DEPS ACT_FLAGS SYNTH_FLAGS DECOMP_FLAGS \
 	DFLOW_FLAGS NETLIST_TECH NETLIST_FLAGS
 key := $(shell PATH=$(call quote,$(tool_path)); export PATH; \
 	{ printf '%s\n' $(foreach var,$(key_vars),$(call quote,$(var)=$($(var)))) $(call quote,$(project_path)); \
+	  printf '%s\n' 'CAD_HOME:$(origin CAD_HOME)' 'ACT_TECH:$(origin ACT_TECH)'; \
 	  sha256sum < $(call quote,$(aak_makefile)); \
 	  for tool in adepend actflat actsim synth2 dflowmap prs2net yosys abc; do \
 		if path=$$(command -v "$$tool"); then stat -Lc '%n %s %y %z' "$$path"; fi; \
@@ -270,6 +271,12 @@ endif
 ifneq ($(strip $(NETLIST_TECH)),)
 netlist: $(out)/design.sp
 	@printf '%s\n' '$<'
+# adepend does not see prs2net's -T directory. Regenerate only the final
+# netlist instead of walking an arbitrary external tree or guessing includes.
+ifneq ($(filter /%,$(NETLIST_TECH)),)
+.PHONY: force-external-netlist
+$(out)/design.sp: force-external-netlist
+endif
 $(out)/design.sp: $(out)/prs-flat.act
 	@tmp=$$(mktemp '$@.XXXXXX'); trap 'rm -f -- "$$tmp"' EXIT; \
 	export ACT_PATH="$(map_path)"$(call quote,$(project_path)); \

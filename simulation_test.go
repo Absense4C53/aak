@@ -85,7 +85,7 @@ esac
 		{"error", "128", "exit status 7", 38},
 		{"timer", "128", "simulation timed out", 25},
 		{"stubborn", "128", "simulator killed", 25},
-		{"held", "128", "descendants held output open", 25},
+		{"held", "128", "output drain timed out", 25},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ready := filepath.Join(root, "ready-"+tc.name)
@@ -195,6 +195,46 @@ func assertStopped(t *testing.T, ready string) {
 		}
 	}
 	t.Fatalf("descendant %s was not reaped", pid)
+}
+
+type slowOutput struct {
+	bytes.Buffer
+}
+
+func (w *slowOutput) Write(p []byte) (int, error) {
+	time.Sleep(time.Second)
+	return w.Buffer.Write(p)
+}
+
+func TestSupervisorSlowOutput(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	var out slowOutput
+	cmd := exec.Command("sh", "-c", "echo hi")
+	if err := supervise(ctx, cmd, &out, &bytes.Buffer{}, true); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "hi\n" {
+		t.Fatalf("incomplete output: %q", out.String())
+	}
+}
+
+type blockedOutput chan struct{}
+
+func (w blockedOutput) Write(p []byte) (int, error) {
+	<-w
+	return len(p), nil
+}
+
+func TestSupervisorBoundsBlockedOutput(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	out := make(blockedOutput)
+	defer close(out)
+	cmd := exec.Command("sh", "-c", "echo hi")
+	if err := supervise(ctx, cmd, out, nil, false); err != errOutputDrain {
+		t.Fatalf("expected drain timeout, got %v", err)
+	}
 }
 
 func TestSupervisorReapsSilentOrphan(t *testing.T) {

@@ -57,6 +57,12 @@ To generate a SPICE netlist, set `NETLIST_TECH` to the name of an installed ACT
 technology or the absolute path to an ACT technology configuration directory.
 
 For example, set `NETLIST_TECH = sky130l` in `aak.config.mk` and run `aak netlist`.
+With an absolute directory, each `netlist` invocation reruns `prs2net` because
+`adepend` does not see its `-T` selection. Upstream products still use normal
+incremental rules. If the technology also affects earlier stages, list those
+external inputs in `CONFIG_DEPS`. Pin the directory contents and included
+files to reproduce a build. AAK neither snapshots them nor assigns a new
+output path for edits at the same location.
 
 AAK writes build outputs and simulation logs to `build/aak/`. Run `aak clean` to
 remove that directory. Both `build` and `build/aak` must be real directories if
@@ -86,8 +92,11 @@ deadline the CLI sends TERM, allows up to 2.5 seconds for shutdown, then sends
 KILL. The CLI also stops remaining group members on Make exit and reaps adopted
 orphans. A simulator failure or log overflow stops the monitored simulator
 through its timer, and remaining members of the group are collected at Make
-exit. If a process outlives its parent and keeps an output pipe open, the
-supervisor bounds the drain wait and fails the invocation. A process that
+exit. After child exit the supervisor allows 250 ms for output to drain.
+If a destination write is pending at that point, it allows up to 3 seconds
+total for draining, subject to the command deadline. A drain timeout fails
+the invocation. An open pipe or a slow receiver can cause it. The supervisor
+cannot interrupt an arbitrary blocked writer. A process that
 actively leaves the group (for example, with `setsid`) may survive. The size
 limit applies to each captured `sim.log`. Build artifacts, other tool-written
 files and accumulated logs across runs have their own disk footprint.
@@ -109,6 +118,22 @@ relative include that happens to resolve during dependency scanning can fail
 in a later stage. List all nested include files in `CONFIG_DEPS` so editing
 them invalidates dependent build artifacts. `CONFIG_DEPS` adds Make
 prerequisites. ACT loads the files through the project's include directives.
+
+AAK separates builds by `ACT_HOME`, `CAD_HOME`, `ACT_TECH` and the ordered
+project search path derived from `ACT_PATH`. Keep these settings and external
+libraries fixed for reproducible builds. Make tracks edits by modification
+time for imports and configuration files reported by `adepend`. Declare
+additional external files, including stage-specific CAD configuration, in
+`CONFIG_DEPS`.
+
+Adding a file earlier in an unchanged search path can shadow a tracked file.
+AAK does not scan search directories for new candidates. Run `aak clean`
+after such changes, or create a stamp file, add `CONFIG_DEPS += imports.stamp`
+to `aak.config.mk` and run `touch imports.stamp` whenever resolution can
+change. Clean after restoring inputs with preserved timestamps.
+
+Run `bash tests/build-inputs-regression.sh` with the generic and sky130l ACT
+configurations installed to check these build inputs and netlist generation.
 
 Run `bash tests/config-regression.sh` from the AAK checkout to verify configuration
 loading and incremental rebuilds against your ACT installation.

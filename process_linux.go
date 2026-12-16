@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -15,10 +16,11 @@ import (
 
 const (
 	outputGrace = 250 * time.Millisecond
+	drainLimit  = 3 * time.Second
 	stopGrace   = 2500 * time.Millisecond
 )
 
-var errOutputHeld = errors.New("child exited while descendants held output open")
+var errOutputDrain = errors.New("output drain timed out after child exit")
 
 // supervise owns the command's pipes. It can wait for the command independently
 // of output EOF, and can close its readers even if an escaped process holds a
@@ -72,10 +74,11 @@ func supervise(ctx context.Context, cmd *exec.Cmd, stdout, stderr io.Writer, gro
 
 	var copies sync.WaitGroup
 	var outputLock sync.Mutex
+	var writing int32
 	copyErr := make(chan error, 2)
 	copyOutput := func(dst io.Writer, src *os.File) {
 		defer copies.Done()
-		_, err := io.Copy(serialWriter{dst, &outputLock}, src)
+		_, err := io.Copy(serialWriter{dst, &outputLock, &writing}, src)
 		if err != nil {
 			copyErr <- err
 		}
@@ -100,16 +103,27 @@ func supervise(ctx context.Context, cmd *exec.Cmd, stdout, stderr io.Writer, gro
 	case <-exited:
 		cause = waitErr
 		if cause == nil {
-			select {
-			case <-drained:
-			case <-ctx.Done():
-				cause = ctx.Err()
-			case <-time.After(outputGrace):
-				cause = errOutputHeld
+			// A copy can be waiting for the sink, even with all pipe writers
+			// closed. Allow one bounded extension for queued or active writes.
+			waitDrain := func(grace time.Duration) error {
+				select {
+				case <-drained:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				case err := <-copyErr:
+					return err
+				case <-time.After(grace):
+					return errOutputDrain
+				}
+			}
+			cause = waitDrain(outputGrace)
+			if cause == errOutputDrain && atomic.LoadInt32(&writing) > 0 {
+				cause = waitDrain(drainLimit - outputGrace)
 			}
 		}
 	}
-	if cause == nil || cause == errOutputHeld {
+	if cause == nil || cause == errOutputDrain {
 		select {
 		case cause = <-copyErr:
 		default:
@@ -155,7 +169,7 @@ func supervise(ctx context.Context, cmd *exec.Cmd, stdout, stderr io.Writer, gro
 		return ctx.Err()
 	}
 	// Preserve a timer's failure status even if an orphan also holds its pipe.
-	if cause == nil || (cause == errOutputHeld && processErr != nil) {
+	if cause == nil || (cause == errOutputDrain && processErr != nil) {
 		return processErr
 	}
 	return cause
@@ -181,11 +195,14 @@ func reapGroup(group int) error {
 }
 
 type serialWriter struct {
-	dst io.Writer
-	mu  *sync.Mutex
+	dst     io.Writer
+	mu      *sync.Mutex
+	writing *int32
 }
 
 func (w serialWriter) Write(p []byte) (int, error) {
+	atomic.AddInt32(w.writing, 1)
+	defer atomic.AddInt32(w.writing, -1)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.dst.Write(p)

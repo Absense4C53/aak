@@ -7,8 +7,9 @@ An independently maintained ACT project tool with an embedded GNU Make backend.
 AAK requires a Linux environment, GNU Make 4.3 or later, and the ACT toolchain.
 Set `ACT_HOME` to the ACT installation directory. [ACT installation guide](https://avlsi.csl.yale.edu/act/doku.php?id=install)
 
-The module declares Go 1.17 based on its language and standard library usage.
-Go 1.26.11 has been tested. The following command builds for Linux amd64.
+The module declares Go 1.18 as a candidate minimum. Compatibility with
+Go 1.18 has not been verified. The development toolchain is Go 1.26.11.
+The following command builds for Linux amd64.
 
 ~~~sh
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/aak .

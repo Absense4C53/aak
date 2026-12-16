@@ -235,7 +235,7 @@ func parseProject(root string, raw map[string]any) (*Project, error) {
 		return nil, fmt.Errorf("defaults: %w", err)
 	}
 	for _, name := range names(profiles.fields) {
-		if name == "default" || !segment.MatchString(name) {
+		if name == "default" || !ValidObjectName(name) {
 			return nil, fmt.Errorf("profiles.%s: invalid or reserved name", name)
 		}
 		r := table{fields: profiles.object(name)}
@@ -254,7 +254,7 @@ func parseProject(root string, raw map[string]any) (*Project, error) {
 		return nil, fmt.Errorf("designs: expected at least one design")
 	}
 	for _, name := range names(designs.fields) {
-		if !segment.MatchString(name) {
+		if !ValidObjectName(name) {
 			return nil, fmt.Errorf("designs.%s: invalid name", name)
 		}
 		r := table{fields: designs.object(name)}

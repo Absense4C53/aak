@@ -14,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/Absense4C53/aak/internal/config"
 )
 
 const version = "0.1.0-dev"
@@ -27,16 +29,19 @@ const usage = `Usage: aak [options] <command>
   synth              Synthesize the design to PRS
   sim, sim-prs       Run the configured CHP or PRS test
   test [NAME]        Run all discovered tests or tests/NAME.act
-  netlist            Generate a SPICE netlist using NETLIST_TECH
-  clean              Remove build/aak/
+  netlist            Generate a SPICE netlist for the configured technology
+  clean              Remove build products (use --design or --design and --profile to narrow TOML scope)
   help, --help       Show this help
   version, --version Show the CLI version and Make backend SHA-256
 
   --project-dir DIR       Project directory (default current directory)
-  --timeout DURATION      Make deadline (default 15m for sim and test, 0 otherwise)
+  --design NAME           Select an aak.toml design
+  --profile NAME          Select an aak.toml profile
+  --timeout DURATION      Lock wait and operation deadline (default 15m for sim and test, 0 otherwise)
   --sim-log-limit BYTES   Limit per simulation log (default 67108864)
 
-Build commands read aak.config.mk in the project directory.
+doctor, check, dflow, synth and netlist support aak.toml.
+Legacy projects use aak.config.mk. A project may only use one configuration file.
 `
 
 var (
@@ -56,8 +61,10 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 	flags.SetOutput(stderr)
 	flags.Usage = func() {}
 	dir := flags.String("project-dir", ".", "project directory")
+	design := flags.String("design", "", "design name")
+	profile := flags.String("profile", "", "profile name")
 	showVersion := flags.Bool("version", false, "show version")
-	deadline := flags.Duration("timeout", 0, "Make deadline")
+	deadline := flags.Duration("timeout", 0, "operation deadline")
 	logLimit := flags.Int64("sim-log-limit", 64<<20, "simulation log limit in bytes")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -66,16 +73,32 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
-	timeoutSet := false
-	flags.Visit(func(f *flag.Flag) { timeoutSet = timeoutSet || f.Name == "timeout" })
+	timeoutSet, selectionSet, emptySelection := false, false, false
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "timeout":
+			timeoutSet = true
+		case "design", "profile":
+			selectionSet = true
+			emptySelection = emptySelection || f.Value.String() == ""
+		}
+	})
+	if emptySelection {
+		fmt.Fprintln(stderr, "aak: --design and --profile require nonempty names")
+		return 2
+	}
 	if *deadline < 0 || *logLimit <= 0 {
 		fmt.Fprintln(stderr, "aak: --timeout must be nonnegative and --sim-log-limit must be positive")
 		return 2
 	}
 
-	command, goal, err := dispatch(flags.Args(), *showVersion)
-	if err != nil {
-		fmt.Fprintf(stderr, "aak: %v (see aak --help)\n", err)
+	command, goal, dispatchErr := dispatch(flags.Args(), *showVersion)
+	if dispatchErr != nil && !*showVersion && flags.Arg(0) == "test" {
+		// TOML test forms belong to a later milestone. Diagnose that mode
+		// before applying the legacy test-name grammar.
+		command = "test"
+	} else if dispatchErr != nil {
+		fmt.Fprintf(stderr, "aak: %v (see aak --help)\n", dispatchErr)
 		return 2
 	}
 	switch command {
@@ -87,8 +110,37 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 		return 0
 	}
 
+	if command == "init" && selectionSet {
+		fmt.Fprintln(stderr, "aak: init does not select a design or profile")
+		return 2
+	}
 	project, err := projectDir(*dir, command == "init")
 	if err == nil {
+		tomlMode, modeErr := projectUsesTOML(project)
+		if modeErr != nil {
+			fmt.Fprintf(stderr, "aak: %v\n", modeErr)
+			return 2
+		}
+		var build config.Configuration
+		scope := buildScope{*design, *profile}
+		if tomlMode {
+			if command == "clean" {
+				err = scope.validate()
+			} else {
+				build, err = selectTOMLBuild(project, command, *design, *profile)
+			}
+			if err != nil {
+				fmt.Fprintf(stderr, "aak: %v\n", err)
+				return 2
+			}
+		} else if selectionSet {
+			fmt.Fprintln(stderr, "aak: --design and --profile require aak.toml")
+			return 2
+		}
+		if dispatchErr != nil && !tomlMode {
+			fmt.Fprintf(stderr, "aak: %v (see aak --help)\n", dispatchErr)
+			return 2
+		}
 		if command == "init" {
 			err = initProject(project)
 			if err == nil {
@@ -106,11 +158,27 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 				ctx, cancel = context.WithTimeout(ctx, *deadline)
 				defer cancel()
 			}
+			if tomlMode {
+				if command == "clean" {
+					err = cleanTOML(ctx, project, scope, stdout, stderr)
+				} else {
+					err = runTOMLMake(ctx, project, goal, build, stdin, stdout, stderr)
+				}
+				if err != nil {
+					fmt.Fprintf(stderr, "aak: %s failed: %v\n", goal, err)
+					return 1
+				}
+				return 0
+			}
 			err = runMake(ctx, project, goal, *logLimit, stdin, stdout, stderr)
 			if err == nil {
 				return 0
 			}
 		}
+	}
+	if dispatchErr != nil {
+		fmt.Fprintf(stderr, "aak: %v (see aak --help)\n", dispatchErr)
+		return 2
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) && exitErr.ExitCode() > 0 {
@@ -198,9 +266,13 @@ func runMake(ctx context.Context, project, goal string, logLimit int64, stdin *o
 		return fmt.Errorf("release Make backend: %w", err)
 	}
 
-	cmd := exec.Command("make", "-f", backend,
+	return runBackend(ctx, project, stdin, stdout, stderr, nil, "-f", backend,
 		fmt.Sprintf("aak_runner=/proc/%d/exe", os.Getpid()),
 		fmt.Sprintf("aak_log_limit=%d", logLimit), "--", goal)
+}
+
+func runBackend(ctx context.Context, project string, stdin *os.File, stdout, stderr io.Writer, locks []*os.File, args ...string) error {
+	cmd := exec.Command("make", args...)
 	cmd.Dir = project
 	if stdin != nil {
 		cmd.Stdin = stdin
@@ -208,6 +280,7 @@ func runMake(ctx context.Context, project, goal string, logLimit int64, stdin *o
 	// Use only the selected goal and makefile. Inherited Make settings can
 	// otherwise inject options, rules, variable overrides, and jobserver state.
 	cmd.Env = makeEnv(os.Environ())
+	cmd.ExtraFiles = locks
 	return supervise(ctx, cmd, stdout, stderr, true)
 }
 

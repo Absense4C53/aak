@@ -215,6 +215,11 @@ func (p *Project) ForTest(id, profile string) (Configuration, error) {
 
 var segment = regexp.MustCompile("^[A-Za-z_][A-Za-z0-9_-]*$")
 
+// ValidObjectName checks the single-segment syntax for a Design or Profile.
+func ValidObjectName(name string) bool {
+	return segment.MatchString(name)
+}
+
 func validID(id string) bool {
 	for _, part := range strings.Split(id, "/") {
 		if !segment.MatchString(part) {

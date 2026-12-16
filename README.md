@@ -33,9 +33,10 @@ files and `aak.config.mk`.
 
 Pass `--project-dir DIR` before the command. Relative values resolve from the
 caller's current directory, which is also the default project directory.
-AAK runs Make in the resolved project root. Make reads `aak.config.mk` there
-and applies the existing project-relative path rules. Use projects whose
-Make configuration you trust, since GNU Make evaluates the file as code.
+AAK runs Make in the resolved project root. For legacy projects, Make reads
+`aak.config.mk` there and applies the existing project-relative path rules.
+Use projects whose Make configuration you trust, since GNU Make evaluates
+the file as code.
 
 AAK releases the embedded rules under
 `${XDG_CACHE_HOME:-$HOME/.cache}/aak/backend/<sha256>/Makefile.aak`.
@@ -65,9 +66,9 @@ external inputs in `CONFIG_DEPS`. Pin the directory contents and included
 files to reproduce a build. AAK neither snapshots them nor assigns a new
 output path for edits at the same location.
 
-AAK writes build outputs and simulation logs to `build/aak/`. Run `aak clean` to
-remove that directory. Both `build` and `build/aak` must be real directories if
-present.
+Legacy projects write build outputs and simulation logs to `build/aak/`.
+Run `aak clean` to remove that directory. Both `build` and `build/aak` must be
+real directories if present.
 
 AAK prints one PASS line per successful test. On failure it reports the reason,
 the run's own `sim.log` path and up to the last 4096 bytes of simulator output.
@@ -147,6 +148,26 @@ configurations installed to check these build inputs and netlist generation.
 Run `bash tests/config-regression.sh` from the AAK checkout to verify configuration
 loading and incremental rebuilds against your ACT installation.
 
+## TOML builds and cleanup
+
+Use `aak.toml` as the project configuration for `doctor`, `check`, `dflow`,
+`synth` and `netlist`. Pass `--design` and `--profile` before the command to
+select a combination. Keep one configuration file per project. See the
+[configuration architecture](ARCHITECTURE.md#d2-工程对象与配置) for defaults.
+
+TOML builds write to `build/aak-toml/<design>/<profile>/<fingerprint>/`.
+`aak clean` removes the TOML build tree. `aak --design D clean` removes a
+design's products. `aak --design D --profile P clean` removes one combination's
+products. Names can refer to historical products, and a missing subtree is a
+successful no-op. A profile requires an explicit design for cleanup.
+
+Builds acquire a project shared lock, then the combination's exclusive lock.
+Cleanup takes the project exclusive lock for every scope. The lock files live
+in `.aak-locks/` in the resolved project root and survive cleanup. AAK holds
+them through process shutdown and reaping. `--timeout` covers waiting and
+execution. Cancellation while waiting leaves products untouched. Cancellation
+during removal can leave part of the tree for a subsequent `clean` to remove.
+
 ## Development verification
 
 From the AAK checkout on Linux or WSL, point `ACT_HOME` at an installed ACT
@@ -158,13 +179,14 @@ ACT_HOME=/opt/act bash tests/verify.sh
 
 Use a local Go toolchain with cgo and a C compiler for the race detector, Bash,
 GNU Make 4.3 or later, and GNU coreutils. The ACT integration regressions need
-`adepend`, `actflat`, `actsim`, `synth2` with its ABC synthesis backend, and
-`prs2net`, with the `generic` and `sky130l` configurations installed under
+`adepend`, `actflat`, `actsim`, `synth2` with its ABC synthesis backend,
+`dflowmap`, and `prs2net`, with the `generic` and `sky130l` configurations installed under
 `ACT_HOME/conf`.
 
 The script uses `GOTOOLCHAIN=local` and runs Go race tests, `go vet`, the
-simulator-limit regression with a stub toolchain, and the configuration, PRS
-incremental, and build-input regressions against the installed ACT tools.
+simulator-limit and TOML lock and cleanup regressions with stub tools, and the
+configuration, PRS incremental, build-input and TOML build regressions against
+the installed ACT tools.
 Each shell regression retains its own time and file size limits. The script
 reports each result and exits nonzero if any check fails.
 

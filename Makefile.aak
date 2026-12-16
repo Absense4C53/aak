@@ -60,8 +60,8 @@ tests := $(if $(aak_toml),,$(basename $(notdir $(wildcard tests/*_test.act))))
 chp_tests := $(filter-out %_prs_test,$(tests))
 prs_tests := $(filter %_prs_test,$(tests))
 test_goals := $(addprefix test-,$(tests))
-chp_goals := $(addprefix test-,$(chp_tests))
-prs_goals := $(addprefix test-,$(prs_tests))
+chp_goals := $(if $(aak_toml),$(aak_plan_chp),$(addprefix test-,$(chp_tests)))
+prs_goals := $(if $(aak_toml),$(aak_plan_prs),$(addprefix test-,$(prs_tests)))
 mapped_chp_goals := $(if $(filter dataflow,$(FLOW)),$(chp_goals))
 sim_goal := test-$(SIM_TEST)
 sim_prs_goal := test-$(PRS_TEST)
@@ -279,7 +279,48 @@ ifneq ($(mapped_chp_goals),)
 $(mapped_chp_goals): $(map_outputs)
 endif
 
-ifneq ($(test_goals),)
+# Common simulation setup. The caller sets the absolute input and optional
+# command file, the test top, model and DUT binding, and enters its run directory.
+define sim_setup
+export ACT_PATH="$$work:$(map_path)"$(call quote,$(project_path)); \
+	{ $(act_config_includes); printf 'string level.default "%s"\n' "$$model"; } > sim.conf; \
+	if test "$$model" = prs; then \
+		dut_path=$$(realpath -e -- '$(prs_input)'); \
+		printf 'import "%s";\n' "$$dut_path" > aak_dut.act; \
+		harness="$$top"; case "$$top" in *'<'*) ;; *) harness="$$top<>";; esac; \
+		if test "$$binding" = ptype; then \
+			template=$${top%%<*}; template_args=; \
+			case "$$top" in *'<'*) template_args=$${top#*<}; template_args=$${template_args%>}; esac; \
+			dut_top=$(call quote,$(PRS_TOP)); dut_type=$(call quote,$(PRS_TOP)$(if $(findstring <,$(PRS_TOP)),,<>)); \
+			harness="$$template<@$$dut_top$${template_args:+,$$template_args}>"; \
+			printf 'import "%s";\ndefproc aak_test() { %s bench; }\n' "$$input" "$$harness" > top.act; \
+			input=top.act; top=aak_test; \
+			harness="$$template<@$$dut_type$${template_args:+,$$template_args}>"; \
+		fi; \
+		printf 'string_tablex level.types.chp "%s"\n' "$$harness" >> sim.conf; \
+	fi; \
+	{ if test -n "$$commands"; then cat -- "$$commands"; \
+	  elif test "$$model" = prs; then printf '%s\n' 'mode reset' 'set Reset 1' cycle 'mode run' 'set Reset 0' cycle; \
+	  else printf '%s\n' exit-on-warn cycle; fi; printf '\nquit\n'; } > commands
+endef
+simulate = $(call run_act,sim.conf,$(1)) actsim $(ACT_FLAGS) $(2) -Wlang_subst:on \
+	$(if $(filter $@,$(prs_goals)),-ref=$(PRS_REFINE)) "$$input" "$$top" < commands
+
+ifneq ($(aak_toml),)
+ifneq ($(strip $(chp_goals) $(prs_goals)),)
+# Go supplies goals in selection order. Keep execution serial even if Make
+# is invoked with a parallel setting. Test fields never enter the build key.
+.NOTPARALLEL:
+.PHONY: $(chp_goals) $(prs_goals)
+$(chp_goals) $(prs_goals):
+	@work=$$($(aak_runner) __stage-test '$($@_report)' '$(out)/tests/$($@_id)'); cd "$$work"; \
+	model=$(if $(filter $@,$(prs_goals)),prs,chp); binding='$($@_dut)'; \
+	input='$($@_source)'; top='$($@_top)'; commands='$($@_sim)'; \
+	$(sim_setup); \
+	$(call simulate,command $(aak_runner) __test-sim '$($@_report)' $(aak_log_limit) '$($@_timeout)',$($@_flags)); \
+	printf '%s\n' '$($@_id): PASS'
+endif
+else ifneq ($(test_goals),)
 # The CLI supplies the Go capture helper. Internal direct Make calls use the
 # shell's file size limit (at most 64 MiB with Linux sh or bash block units).
 # Lower only the soft limit, and leave any stricter inherited limit in place.
@@ -291,25 +332,11 @@ sim_runner = $(if $(aak_runner),command $(aak_runner) __sim $(aak_log_limit) $(c
 $(test_goals): test-%: tests/%.act
 	@$(call stage,$(out)/tests/$*); \
 	model=$(if $(filter $@,$(prs_goals)),prs,chp); input=$(call quote,$(abspath tests/$*.act)); top='$*'; \
-	export ACT_PATH="$$work:$(map_path)"$(call quote,$(project_path)); \
-	{ $(act_config_includes); printf 'string level.default "%s"\n' "$$model"; } > sim.conf; \
-	if test "$$model" = prs; then \
-		printf 'import "%s";\n' "$$(realpath '$(prs_input)')" > aak_dut.act; \
-		harness='$*<>'; \
-		if test -n '$(filter $*,$(PRS_TEMPLATE_TESTS))'; then \
-			printf 'import "%s";\ndefproc aak_test() { %s<@%s> bench; }\n' "$$input" '$*' $(call quote,$(PRS_TOP)) > top.act; \
-			input=top.act; top=aak_test; \
-			harness=$(call quote,$*<@$(PRS_TOP)$(if $(findstring <,$(PRS_TOP)),,<>)>); \
-		fi; \
-		printf 'string_tablex level.types.chp "%s"\n' "$$harness" >> sim.conf; \
-	fi; \
-	{ if test -f '$(CURDIR)/tests/$*.sim'; then cat '$(CURDIR)/tests/$*.sim'; \
-	  elif test "$$model" = prs; then printf '%s\n' 'mode reset' 'set Reset 1' cycle 'mode run' 'set Reset 0' cycle; \
-	  else printf '%s\n' exit-on-warn cycle; fi; printf '\nquit\n'; } > commands; \
+	binding=$(if $(filter $*,$(PRS_TEMPLATE_TESTS)),ptype,import); commands=; \
+	if test -f '$(CURDIR)/tests/$*.sim'; then commands='$(CURDIR)/tests/$*.sim'; fi; \
+	$(sim_setup); \
 	status=0; trap 'rm -f -- "$$work.link"' EXIT; \
-	$(call run_act,sim.conf,$(sim_runner)) actsim $(ACT_FLAGS) $(SIM_FLAGS) -Wlang_subst:on \
-		$(if $(filter $@,$(prs_goals)),-ref=$(PRS_REFINE)) "$$input" "$$top" \
-		< commands $(if $(aak_runner),,> sim.log 2>&1) || status=$$?; \
+	$(call simulate,$(sim_runner),$(SIM_FLAGS)) $(if $(aak_runner),,> sim.log 2>&1) || status=$$?; \
 	$(if $(aak_runner),,\
 	if test "$$status" -ne 0 || grep -Eq 'ASSERTION failed:|Execution aborted\.|substituting .* model|add-dflow-inst' sim.log \
 		|| ! grep -Eq '^\[[[:space:]]*[0-9]+\][[:space:]]+<[^>]*>[[:space:]]+ACT_TEST_PASS[[:space:]]*$$' sim.log; then \

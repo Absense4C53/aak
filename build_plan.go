@@ -54,44 +54,50 @@ func selectTOMLBuild(project, goal, design, profile string) (config.Configuratio
 	if goal == "netlist" && c.NetlistTech == "" {
 		return c, fmt.Errorf("aak.toml: set netlist_tech for design %s (profile %s)", c.DesignName, c.ProfileName)
 	}
+	return c, validateACTEnvironment()
+}
+
+func validateACTEnvironment() error {
 	for _, arg := range strings.Fields(os.Getenv("ACT_STD_CMDLINE")) {
 		if arg == "-cnf" || strings.HasPrefix(arg, "-cnf=") {
-			return c, fmt.Errorf("remove -cnf from ACT_STD_CMDLINE and use act_configs in aak.toml")
+			return fmt.Errorf("remove -cnf from ACT_STD_CMDLINE and use act_configs in aak.toml")
 		}
 	}
 	for _, path := range strings.Split(os.Getenv("ACT_PATH"), ":") {
 		if !makePath.MatchString("/" + path) {
-			return c, fmt.Errorf("unsupported ACT_PATH component %q", path)
+			return fmt.Errorf("unsupported ACT_PATH component %q", path)
 		}
 	}
 	for _, name := range []string{"ACT_HOME", "CAD_HOME", "ACT_TECH"} {
 		if value := os.Getenv(name); !makePath.MatchString("/" + value) {
-			return c, fmt.Errorf("unsupported %s value %q", name, value)
+			return fmt.Errorf("unsupported %s value %q", name, value)
 		}
 	}
-	return c, nil
+	return nil
 }
 
-// The plan uses immediate Make literals. Only the *_FLAGS values contain
-// shell syntax, with one quoted word per argv element. Recipe expansion of
-// aak_nl supplies embedded newlines without making them Make syntax.
+// The plan uses immediate Make literals. Flag values contain one shell-quoted
+// word per argv element. Recipe expansion supplies embedded newlines.
+func makeArgv(args []string) string {
+	escape := strings.NewReplacer("$", "$$", "#", "$(aak_hash)")
+	words := make([]string, len(args))
+	for i, arg := range args {
+		word := "'" + strings.ReplaceAll(arg, "'", "'\"'\"'") + "'"
+		words[i] = strings.ReplaceAll(escape.Replace(word), "\n", "'\"$(aak_nl)\"'")
+	}
+	return strings.Join(words, " ")
+}
+
 func makePlan(c config.Configuration, buildDir, report string) string {
 	var plan strings.Builder
 	plan.WriteString("override aak_plan := 1\naak_hash := \\#\naak_nl := $$aak_nl\n")
-	escape := strings.NewReplacer("$", "$$", "#", "$(aak_hash)")
 	set := func(name, literal string) {
 		fmt.Fprintf(&plan, "override %s := %s\n", name, literal)
 	}
-	argv := func(args []string) string {
-		words := make([]string, len(args))
-		for i, arg := range args {
-			word := "'" + strings.ReplaceAll(arg, "'", "'\"'\"'") + "'"
-			words[i] = strings.ReplaceAll(escape.Replace(word), "\n", "'\"$(aak_nl)\"'")
-		}
-		return strings.Join(words, " ")
-	}
 	set("aak_build_dir", buildDir)
 	set("aak_report", report)
+	set("aak_plan_chp", "")
+	set("aak_plan_prs", "")
 	set("SOURCE", c.Source)
 	set("TOP", c.Top)
 	set("FLOW", c.Flow)
@@ -103,11 +109,11 @@ func makePlan(c config.Configuration, buildDir, report string) string {
 	set("NETLIST_TECH", c.NetlistTech)
 	set("ACT_CONFIGS", strings.Join(c.ActConfigs, " "))
 	set("CONFIG_DEPS", strings.Join(c.ConfigDeps, " "))
-	set("ACT_FLAGS", argv(c.ActFlags))
-	set("DFLOW_FLAGS", argv(c.DflowFlags))
-	set("DECOMP_FLAGS", argv(c.DecompFlags))
-	set("SYNTH_FLAGS", argv(c.SynthFlags))
-	set("NETLIST_FLAGS", argv(c.NetlistFlags))
+	set("ACT_FLAGS", makeArgv(c.ActFlags))
+	set("DFLOW_FLAGS", makeArgv(c.DflowFlags))
+	set("DECOMP_FLAGS", makeArgv(c.DecompFlags))
+	set("SYNTH_FLAGS", makeArgv(c.SynthFlags))
+	set("NETLIST_FLAGS", makeArgv(c.NetlistFlags))
 	return plan.String()
 }
 
@@ -126,7 +132,7 @@ func runTOMLMake(ctx context.Context, project, goal string, c config.Configurati
 			return err
 		}
 		defer projectLock.Close()
-		comboLock, err := lockBuildCombination(ctx, root, scope)
+		comboLock, err := prepareBuildCombination(ctx, root, scope)
 		if err != nil {
 			return err
 		}
@@ -134,31 +140,14 @@ func runTOMLMake(ctx context.Context, project, goal string, c config.Configurati
 		// Make inherits both descriptors. If the CLI is killed before it
 		// can supervise shutdown, live build processes still own the locks.
 		locks = []*os.File{projectLock, comboLock}
-		output, err := openBuildDirectory(root, scope.components(), true)
-		if err != nil {
-			return err
-		}
-		output.Close()
 	}
-	backend, err := releaseBackend()
-	if err != nil {
-		return fmt.Errorf("release Make backend: %w", err)
-	}
-	if !makePath.MatchString(os.TempDir()) {
-		return fmt.Errorf("unsupported temporary directory %q", os.TempDir())
-	}
-	temp, err := os.MkdirTemp("", "aak-plan-")
+	temp, err := newPlanDirectory()
 	if err != nil {
 		return err
 	}
-	defer os.Remove(temp)
+	defer os.RemoveAll(temp)
 	plan, report := filepath.Join(temp, "plan.mk"), filepath.Join(temp, "products")
-	defer os.Remove(plan)
-	defer os.Remove(report)
-	if err := os.WriteFile(plan, []byte(makePlan(c, buildDir, report)), 0600); err != nil {
-		return err
-	}
-	if err := runBackend(ctx, project, stdin, stdout, stderr, locks, "-f", plan, "-f", backend, "--", goal); err != nil {
+	if err := runBuildPlan(ctx, project, plan, makePlan(c, buildDir, report), locks, stdin, stdout, stderr, []string{goal}); err != nil {
 		return err
 	}
 	if goal == "doctor" {
@@ -176,4 +165,26 @@ func runTOMLMake(ctx context.Context, project, goal string, c config.Configurati
 		_, err = fmt.Fprintln(stdout, primary)
 	}
 	return err
+}
+
+func newPlanDirectory() (string, error) {
+	if !makePath.MatchString(os.TempDir()) {
+		return "", fmt.Errorf("unsupported temporary directory %q", os.TempDir())
+	}
+	return os.MkdirTemp("", "aak-plan-")
+}
+
+func runBuildPlan(ctx context.Context, project, plan, content string, locks []*os.File, stdin *os.File, stdout, stderr io.Writer, goals []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	backend, err := releaseBackend()
+	if err != nil {
+		return fmt.Errorf("release Make backend: %w", err)
+	}
+	if err := os.WriteFile(plan, []byte(content), 0600); err != nil {
+		return err
+	}
+	args := append([]string{"-f", plan, "-f", backend, "--"}, goals...)
+	return runBackend(ctx, project, stdin, stdout, stderr, locks, args...)
 }

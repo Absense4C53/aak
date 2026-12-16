@@ -30,7 +30,7 @@ const usage = `Usage: aak [options] <command>
   dflow              Map ACT Dataflow to CHP
   synth              Synthesize the design to PRS
   sim, sim-prs       Run the configured CHP or PRS test
-  test [NAME]        Run all discovered tests or tests/NAME.act
+  test [ID|--all]    Run a test, a design's tests or all TOML tests
   netlist            Generate a SPICE netlist for the configured technology
   clean              Remove build products (use --design or --design and --profile to narrow TOML scope)
   help, --help       Show this help
@@ -43,7 +43,6 @@ const usage = `Usage: aak [options] <command>
   --timeout DURATION      Lock wait and operation deadline (default 15m for sim and test, 0 otherwise)
   --sim-log-limit BYTES   Limit per simulation log (default 67108864)
 
-doctor, check, dflow, synth and netlist support aak.toml.
 Legacy projects use aak.config.mk. A project may only use one configuration file.
 `
 
@@ -53,8 +52,15 @@ var (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "__sim" {
-		os.Exit(runSimulation(os.Args[2:]))
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "__sim":
+			os.Exit(runSimulation(os.Args[2:], ""))
+		case "__stage-test":
+			os.Exit(stageTest(os.Args[2:]))
+		case "__test-sim":
+			os.Exit(runTestSimulation(os.Args[2:]))
+		}
 	}
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
@@ -98,9 +104,8 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 
 	command, goal, dispatchErr := dispatch(flags.Args(), *showVersion)
 	if dispatchErr != nil && !*showVersion && flags.Arg(0) == "test" {
-		// TOML test forms belong to a later milestone. Diagnose that mode
-		// before applying the legacy test-name grammar.
-		command = "test"
+		// The project mode determines which test argument grammar applies.
+		command, goal = "test", "test"
 	} else if dispatchErr != nil {
 		fmt.Fprintf(stderr, "aak: %v (see aak --help)\n", dispatchErr)
 		return 2
@@ -141,11 +146,15 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 			return listObjects(project, goal, *design, *jsonList, stdout, stderr)
 		}
 		var build config.Configuration
+		var tests []config.SelectedTest
 		scope := buildScope{*design, *profile}
 		if tomlMode {
-			if command == "clean" {
+			switch command {
+			case "clean":
 				err = scope.validate()
-			} else {
+			case "sim", "sim-prs", "test":
+				tests, err = selectTOMLTests(project, flags.Args(), *design, *profile)
+			default:
 				build, err = selectTOMLBuild(project, command, *design, *profile)
 			}
 			if err != nil {
@@ -178,9 +187,12 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 				defer cancel()
 			}
 			if tomlMode {
-				if command == "clean" {
+				switch command {
+				case "clean":
 					err = cleanTOML(ctx, project, scope, stdout, stderr)
-				} else {
+				case "sim", "sim-prs", "test":
+					_, err = runTOMLTests(ctx, project, tests, *logLimit, stdin, stdout, stderr)
+				default:
 					err = runTOMLMake(ctx, project, goal, build, stdin, stdout, stderr)
 				}
 				if err != nil {

@@ -199,9 +199,6 @@ Discovery skips links. IDs use project-relative paths without the leading
 `*_prs_test.act` selects PRS. Other matches use CHP. A `[tests."ID"]` entry
 with the same design and source takes precedence over discovery.
 
-TOML execution of `sim`, `sim-prs` and `test` is still unavailable.
-The internal selector uses these rules for future execution.
-
 - `test ID` uses the test's design and rejects conflicting bindings.
   `test` selects a design's tests. An explicit profile excludes tests
   fixed to a different profile.
@@ -213,7 +210,31 @@ The internal selector uses these rules for future execution.
   of the requested model is required.
 - The entire selection must resolve before execution. Empty or ambiguous
   selections fail. Sets sort by design, effective profile and full ID,
-  in that order. Planned execution is serial and stops on the first failure.
+  in that order. Execution is serial and stops on the first failure.
+
+A registered test can specify `sim = "tests/run.sim"` for native simulator
+commands. PRS tests use `dut = "import"` by default to load the selected DUT
+through `aak_dut.act`. Use `dut = "ptype"` when the test takes the DUT as a
+process type parameter.
+
+~~~toml
+[tests."vectors/read"]
+source = "tests/read_test.act"
+sim = "tests/read.sim"
+inputs = [
+    { source = "generated/vector 0.txt", target = "_infile_.0" },
+    { source = "generated/expected.txt", target = "expected/output.txt" },
+]
+~~~
+
+Generate or update the input files before invoking AAK. Each run copies the
+listed files into its own directory under the combination's build fingerprint
+and test ID. Targets are literal relative paths and may contain spaces or
+subdirectories. A staging failure stops the test before simulation. Completed
+and failed runs have separate directories, with `sim.log` created when the
+simulator starts. Input and simulator command changes reuse existing synthesis
+products. The whole test command, including lock waits, shares one `--timeout`
+budget.
 
 ## Development verification
 
@@ -230,10 +251,10 @@ GNU Make 4.3 or later, and GNU coreutils. The ACT integration regressions need
 `dflowmap`, and `prs2net`, with the `generic` and `sky130l` configurations installed under
 `ACT_HOME/conf`.
 
-The script uses `GOTOOLCHAIN=local` and runs Go race tests, `go vet`, the
-simulator-limit and TOML lock and cleanup regressions with stub tools, and the
-configuration, PRS incremental, build-input and TOML build regressions against
-the installed ACT tools.
+The script uses `GOTOOLCHAIN=local` and runs Go race tests, `go vet`,
+simulator-limit, TOML lock and cleanup, and TOML test execution regressions
+with stub tools. It also runs configuration, PRS incremental, build-input,
+TOML build and TOML test execution regressions against the installed ACT tools.
 Each shell regression retains its own time and file size limits. The script
 reports each result and exits nonzero if any check fails.
 

@@ -100,6 +100,20 @@ func lockBuildCombination(ctx context.Context, root *os.File, s buildScope) (*os
 	return lockBuildFile(ctx, dir, s.profile, syscall.LOCK_EX)
 }
 
+func prepareBuildCombination(ctx context.Context, root *os.File, scope buildScope) (*os.File, error) {
+	lock, err := lockBuildCombination(ctx, root, scope)
+	if err != nil {
+		return nil, err
+	}
+	output, err := openBuildDirectory(root, scope.components(), true)
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	output.Close()
+	return lock, nil
+}
+
 func lockBuildFile(ctx context.Context, dir *os.File, name string, mode int) (*os.File, error) {
 	path := filepath.Join(dir.Name(), name)
 	flags := syscall.O_RDWR | syscall.O_CREAT | syscall.O_CLOEXEC | syscall.O_NOFOLLOW | syscall.O_NONBLOCK

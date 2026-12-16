@@ -26,27 +26,41 @@ var (
 // runSimulation is the embedded Make recipe's private entry point. GNU timeout
 // preserves SIM_TIMEOUT syntax and the per-simulation TERM-to-KILL interval.
 // --foreground keeps its processes in the group owned by the outer CLI.
-func runSimulation(args []string) int {
-	if len(args) < 3 {
-		fmt.Fprintln(os.Stderr, "aak: invalid internal simulation arguments")
+func runSimulation(args []string, report string) int {
+	err := captureSimulation(args)
+	if report != "" {
+		marker, message := ".pass", ""
+		if err != nil {
+			marker, message = ".failure", err.Error()
+		}
+		if writeErr := os.WriteFile(report+marker, []byte(message), 0600); writeErr != nil {
+			fmt.Fprintf(os.Stderr, "aak: record simulation result: %v\n", writeErr)
+			return 1
+		}
+	}
+	if err != nil {
 		return 1
+	}
+	return 0
+}
+
+func captureSimulation(args []string) error {
+	if len(args) < 3 {
+		return simulationError(errors.New("invalid internal simulation arguments"))
 	}
 	limit, err := strconv.ParseInt(args[0], 10, 64)
 	if err != nil || limit <= 0 {
-		fmt.Fprintln(os.Stderr, "aak: invalid internal simulation log limit")
-		return 1
+		return simulationError(errors.New("invalid internal simulation log limit"))
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	path, err := filepath.Abs("sim.log")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "aak: locate simulation log: %v\n", err)
-		return 1
+		return simulationError(fmt.Errorf("locate simulation log: %w", err))
 	}
 	log, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0644)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "aak: create simulation log %s: %v\n", path, err)
-		return 1
+		return simulationError(fmt.Errorf("create simulation log %s: %w", path, err))
 	}
 	defer log.Close()
 	timerArgs := append([]string{"--foreground", "-k", "2s", "--", args[1]}, args[2:]...)
@@ -62,7 +76,7 @@ func runSimulation(args []string) int {
 	if err == nil {
 		err = log.Close()
 		if err == nil {
-			return 0
+			return nil
 		}
 	}
 	var exitErr *exec.ExitError
@@ -78,14 +92,19 @@ func runSimulation(args []string) int {
 	if _, seekErr := log.Seek(-diagnosticBytes, io.SeekEnd); seekErr != nil {
 		_, seekErr = log.Seek(0, io.SeekStart)
 		if seekErr != nil {
-			return 1
+			return err
 		}
 	}
 	tail, _ := io.ReadAll(io.LimitReader(log, diagnosticBytes))
 	if len(tail) > 0 {
 		fmt.Fprintf(os.Stderr, "%s\n", tail)
 	}
-	return 1
+	return err
+}
+
+func simulationError(err error) error {
+	fmt.Fprintf(os.Stderr, "aak: %v\n", err)
+	return err
 }
 
 type logLimitWriter struct {
@@ -118,7 +137,7 @@ func simulationVerdict(ctx context.Context, log *os.File) error {
 		if _, err := log.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
-		reader := &logReader{ctx: ctx, file: log}
+		reader := &contextFileReader{ctx: ctx, file: log}
 		matches := check.pattern.MatchReader(bufio.NewReader(reader))
 		if reader.err != nil {
 			return reader.err
@@ -130,14 +149,14 @@ func simulationVerdict(ctx context.Context, log *os.File) error {
 	return nil
 }
 
-// MatchReader treats read errors as EOF. Preserve errors from the log itself.
-type logReader struct {
+// Preserve read errors for clients such as MatchReader that treat them as EOF.
+type contextFileReader struct {
 	ctx  context.Context
 	file *os.File
 	err  error
 }
 
-func (r *logReader) Read(p []byte) (int, error) {
+func (r *contextFileReader) Read(p []byte) (int, error) {
 	if err := r.ctx.Err(); err != nil {
 		r.err = err
 		return 0, err

@@ -105,9 +105,11 @@ act_flags = ` + string(encoded) + "\n"
 	wantStatus(2, "source_unused", "check")
 	toml = strings.Replace(toml, "source_unused = true\n", "", 1)
 	writeTestFile(t, tomlPath, toml, 0600)
-	for _, command := range [][]string{{"sim"}, {"sim-prs"}, {"test", "--all"}, {"test", "nested/test"}, {"init"}} {
-		wantStatus(2, "not implemented for aak.toml", command...)
+	for _, command := range [][]string{{"sim"}, {"sim-prs"}, {"test", "--all"}} {
+		wantStatus(2, "no matching tests", command...)
 	}
+	wantStatus(2, "unknown test", "test", "nested/test")
+	wantStatus(2, "not implemented for aak.toml", "init")
 	legacy := filepath.Join(project, "aak.config.mk")
 	writeTestFile(t, legacy, "$(error unexpected legacy config)\n", 0600)
 	wantStatus(2, "both exist", "doctor")

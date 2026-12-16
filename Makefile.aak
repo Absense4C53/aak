@@ -46,6 +46,9 @@ prs_tests := $(filter %_prs_test,$(tests))
 test_goals := $(addprefix test-,$(tests))
 chp_goals := $(addprefix test-,$(chp_tests))
 prs_goals := $(addprefix test-,$(prs_tests))
+mapped_chp_goals := $(if $(filter dataflow,$(FLOW)),$(chp_goals))
+sim_goal := test-$(SIM_TEST)
+sim_prs_goal := test-$(PRS_TEST)
 
 unknown_tests := $(filter-out $(test_goals),$(filter test-%,$(MAKECMDGOALS)))
 ifneq ($(unknown_tests),)
@@ -54,8 +57,8 @@ endif
 
 .PHONY: all help doctor check sim dflow synth sim-prs test netlist clean $(test_goals)
 all: test
-sim: test-$(SIM_TEST)
-sim-prs: test-$(PRS_TEST)
+sim: $(sim_goal)
+sim-prs: $(sim_prs_goal)
 test: $(test_goals)
 	@test -n '$(tests)' || { echo 'No tests matching tests/*_test.act' >&2; exit 1; }
 
@@ -99,7 +102,7 @@ run_act = aak_act() { \
 		return 2;; \
 	esac; done; \
 	if test -n "$$entry"; then set -- "-cnf=$$entry" "$$@"; fi; \
-	command $(2) "$$tool" "$$@"; \
+	$(or $(2),command) "$$tool" "$$@"; \
 }; aak_act $(call quote,$(1))
 
 # Keep incompatible tool, configuration and command-line variants apart.
@@ -156,7 +159,11 @@ $(deps): $(source) $(aak_makefile) aak.config.mk $(project_config) $(ACT_CONFIGS
 		      print ""; for (p in dep) print p ":" }' >"$$tmp"; \
 	mv -f -- "$$tmp" '$@'
 
-ifneq ($(filter all test check dflow synth sim-prs netlist $(prs_goals) $(if $(filter dataflow,$(FLOW)),sim $(chp_goals)),$(or $(MAKECMDGOALS),all)),)
+# Resolve simulation aliases before checking which tests build design products.
+resolved_goals := $(filter-out sim sim-prs,$(or $(MAKECMDGOALS),all)) \
+	$(if $(filter sim,$(MAKECMDGOALS)),$(sim_goal)) \
+	$(if $(filter sim-prs,$(MAKECMDGOALS)),$(sim_prs_goal))
+ifneq ($(filter all test check dflow synth netlist $(prs_goals) $(mapped_chp_goals),$(resolved_goals)),)
 include $(deps)
 endif
 
@@ -214,14 +221,19 @@ $(out)/prs-flat.act: $(design_products)
 ifneq ($(prs_goals),)
 $(prs_goals): $(out)/prs-flat.act
 endif
-ifneq ($(and $(chp_goals),$(filter dataflow,$(FLOW))),)
-$(chp_goals): $(map_outputs)
+ifneq ($(mapped_chp_goals),)
+$(mapped_chp_goals): $(map_outputs)
 endif
 
 ifneq ($(test_goals),)
 # The CLI supplies the Go capture helper. Internal direct Make calls use the
 # shell's file size limit (at most 64 MiB with Linux sh or bash block units).
-sim_runner = $(if $(aak_runner),$(aak_runner) __sim $(aak_log_limit) $(call quote,$(SIM_TIMEOUT)),ulimit -f 65536 || return; command timeout -k 2s -- $(call quote,$(SIM_TIMEOUT)))
+# Lower only the soft limit, and leave any stricter inherited limit in place.
+direct_sim_runner = file_limit=$$(ulimit -Sf) || return; \
+	if test "$$file_limit" = unlimited || test "$$file_limit" -gt 65536; then \
+		ulimit -Sf 65536 || return; \
+	fi; command timeout -k 2s -- $(call quote,$(SIM_TIMEOUT))
+sim_runner = $(if $(aak_runner),command $(aak_runner) __sim $(aak_log_limit) $(call quote,$(SIM_TIMEOUT)),$(direct_sim_runner))
 $(test_goals): test-%: tests/%.act
 	@$(call stage,$(out)/tests/$*); \
 	model=$(if $(filter $@,$(prs_goals)),prs,chp); input=$(call quote,$(abspath tests/$*.act)); top='$*'; \

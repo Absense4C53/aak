@@ -168,6 +168,53 @@ them through process shutdown and reaping. `--timeout` covers waiting and
 execution. Cancellation while waiting leaves products untouched. Cancellation
 during removal can leave part of the tree for a subsequent `clean` to remove.
 
+## TOML inventories and test selection
+
+~~~sh
+aak list designs
+aak --design cpu list profiles
+aak --project-dir . --json list tests
+~~~
+
+Each list covers the entire project by default. Place `--design D` before
+`list` to show only D, its enabled profiles or its tests. Unknown designs
+are errors. Listing needs no ACT installation, Make, build products or
+generated vectors. Both formats sort by name or full test ID.
+
+Text columns are tab-separated. Designs show name and flow, profiles show
+name, and tests show ID, design, model and fixed profile (`-` if unbound).
+`--json` returns an object with `"version": 1` and one array, possibly empty.
+
+| Array | Fields per item |
+| --- | --- |
+| `designs` | `name`, `flow` |
+| `profiles` | `name`, `designs` (sorted enabling designs within the filter) |
+| `tests` | `id`, `design`, `model`, optional `fixed_profile` (declared binding only) |
+
+With one design, discovery defaults to `tests/*_test.act`. Explicit
+`[[discovery]]` rules replace that default. Set `root` inside the project,
+`design` for multi-design projects and optionally `recursive = true`.
+Discovery skips links. IDs use project-relative paths without the leading
+`tests/` or final `.act`. The filename stem supplies the top, and
+`*_prs_test.act` selects PRS. Other matches use CHP. A `[tests."ID"]` entry
+with the same design and source takes precedence over discovery.
+
+TOML execution of `sim`, `sim-prs` and `test` is still unavailable.
+The internal selector uses these rules for future execution.
+
+- `test ID` uses the test's design and rejects conflicting bindings.
+  `test` selects a design's tests. An explicit profile excludes tests
+  fixed to a different profile.
+- `test --all` takes no ID, `--design` or `--profile`. It selects each
+  project test once. Fixed bindings take precedence. Unbound tests use
+  the design's default profile or its sole enabled profile.
+- `sim` uses the design's CHP `sim_test`, and `sim-prs` uses its PRS
+  `prs_test`. Without a configured default, exactly one eligible test
+  of the requested model is required.
+- The entire selection must resolve before execution. Empty or ambiguous
+  selections fail. Sets sort by design, effective profile and full ID,
+  in that order. Planned execution is serial and stops on the first failure.
+
 ## Development verification
 
 From the AAK checkout on Linux or WSL, point `ACT_HOME` at an installed ACT

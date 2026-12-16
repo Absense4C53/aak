@@ -7,7 +7,7 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// Load reads only aak.toml. Source and input files may be generated later.
+// Load reads aak.toml and indexes test filenames without opening sources or inputs.
 func Load(dir string) (*Project, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {

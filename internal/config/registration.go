@@ -46,60 +46,12 @@ func (p *Project) registrations(tests table, rows []map[string]any) error {
 		if tests.err != nil {
 			return fmt.Errorf("tests: %w", tests.err)
 		}
-		test := Test{
-			Source: r.path(p.Root, "source", r.str("source", "")),
-			Design: r.str("design", only), Profile: r.str("profile", ""),
-			Simulation: r.simulation(),
+		if err := p.register(id, only, r); err != nil {
+			return err
 		}
-		base := filepath.Base(test.Source)
-		test.Top = r.process("top", strings.TrimSuffix(base, ".act"))
-		model := "chp"
-		if strings.HasSuffix(base, "_prs_test.act") {
-			model = "prs"
-		}
-		test.Model = r.enum("model", model, "chp", "prs")
-		if test.Model == "prs" {
-			test.DUT = r.enum("dut", "import", "import", "ptype")
-		}
-		if sim := r.str("sim", ""); sim != "" {
-			test.Sim = r.path(p.Root, "sim", sim)
-		}
-		if d, ok := p.Designs[test.Design]; !ok {
-			r.fail("design", "missing or unknown design "+test.Design)
-		} else if test.Profile != "" {
-			if _, err := selectName("profile", test.Profile, "", d.Profiles); err != nil {
-				r.fail("profile", err.Error())
-			}
-		}
-		targets := []string{"sim.conf", "aak_dut.act", "top.act", "commands", "sim.log"}
-		for i, in := range r.rows("inputs") {
-			item := table{fields: in}
-			src := item.str("source", "")
-			if src == "" {
-				item.fail("source", "required")
-			}
-			if !filepath.IsAbs(src) {
-				src = filepath.Join(p.Root, src)
-			}
-			target := item.str("target", "")
-			if !fs.ValidPath(target) || target == "." || strings.Contains(target, "\\") {
-				item.fail("target", "expected literal relative file path")
-			}
-			for _, other := range targets {
-				if target == other || strings.HasPrefix(target, other+"/") || strings.HasPrefix(other, target+"/") {
-					item.fail("target", "conflicts with "+other)
-				}
-			}
-			if err := item.finish(); err != nil {
-				return fmt.Errorf("tests.%s.inputs[%d]: %w", id, i, err)
-			}
-			targets = append(targets, target)
-			test.Inputs = append(test.Inputs, Input{src, target})
-		}
-		if err := r.finish(); err != nil {
-			return fmt.Errorf("tests.%s: %w", id, err)
-		}
-		p.Tests[id] = test
+	}
+	if err := p.discover(rows == nil); err != nil {
+		return err
 	}
 	for _, name := range names(p.Designs) {
 		d := p.Designs[name]
@@ -121,13 +73,64 @@ func (p *Project) checkDefault(name, key, id, model string) error {
 		if test.Design == name && test.Model == model {
 			return nil
 		}
-	} else if validID(id) && strings.HasSuffix(id, "_test") && strings.HasSuffix(id, "_prs_test") == (model == "prs") {
-		// Existence of a discovered default can only be checked after discovery.
-		for _, rule := range p.Discovery {
-			if rule.Design == name {
-				return nil
-			}
-		}
 	}
 	return fmt.Errorf("designs.%s.%s: invalid %s test reference %q", name, key, model, id)
+}
+
+func (p *Project) register(id, design string, r table) error {
+	test := Test{
+		Source: r.path(p.Root, "source", r.str("source", "")),
+		Design: r.str("design", design), Profile: r.str("profile", ""),
+		Simulation: r.simulation(),
+	}
+	base := filepath.Base(test.Source)
+	test.Top = r.process("top", strings.TrimSuffix(base, ".act"))
+	model := "chp"
+	if strings.HasSuffix(base, "_prs_test.act") {
+		model = "prs"
+	}
+	test.Model = r.enum("model", model, "chp", "prs")
+	if test.Model == "prs" {
+		test.DUT = r.enum("dut", "import", "import", "ptype")
+	}
+	if sim := r.str("sim", ""); sim != "" {
+		test.Sim = r.path(p.Root, "sim", sim)
+	}
+	if d, ok := p.Designs[test.Design]; !ok {
+		r.fail("design", "missing or unknown design "+test.Design)
+	} else if test.Profile != "" {
+		if _, err := selectName("profile", test.Profile, "", d.Profiles); err != nil {
+			r.fail("profile", err.Error())
+		}
+	}
+	targets := []string{"sim.conf", "aak_dut.act", "top.act", "commands", "sim.log"}
+	for i, in := range r.rows("inputs") {
+		item := table{fields: in}
+		src := item.str("source", "")
+		if src == "" {
+			item.fail("source", "required")
+		}
+		if !filepath.IsAbs(src) {
+			src = filepath.Join(p.Root, src)
+		}
+		target := item.str("target", "")
+		if !fs.ValidPath(target) || target == "." || strings.Contains(target, "\\") {
+			item.fail("target", "expected literal relative file path")
+		}
+		for _, other := range targets {
+			if target == other || strings.HasPrefix(target, other+"/") || strings.HasPrefix(other, target+"/") {
+				item.fail("target", "conflicts with "+other)
+			}
+		}
+		if err := item.finish(); err != nil {
+			return fmt.Errorf("tests.%s.inputs[%d]: %w", id, i, err)
+		}
+		targets = append(targets, target)
+		test.Inputs = append(test.Inputs, Input{src, target})
+	}
+	if err := r.finish(); err != nil {
+		return fmt.Errorf("tests.%s: %w", id, err)
+	}
+	p.Tests[id] = test
+	return nil
 }

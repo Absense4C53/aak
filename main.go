@@ -22,6 +22,8 @@ const version = "0.1.0-dev"
 
 const usage = `Usage: aak [options] <command>
 
+  list designs|profiles|tests
+                     List aak.toml objects without running Make
   init               Create an example project
   doctor             Check the ACT toolchain
   check              Parse and elaborate the design
@@ -37,6 +39,7 @@ const usage = `Usage: aak [options] <command>
   --project-dir DIR       Project directory (default current directory)
   --design NAME           Select an aak.toml design
   --profile NAME          Select an aak.toml profile
+  --json                  Print a versioned JSON list
   --timeout DURATION      Lock wait and operation deadline (default 15m for sim and test, 0 otherwise)
   --sim-log-limit BYTES   Limit per simulation log (default 67108864)
 
@@ -63,6 +66,7 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 	dir := flags.String("project-dir", ".", "project directory")
 	design := flags.String("design", "", "design name")
 	profile := flags.String("profile", "", "profile name")
+	jsonList := flags.Bool("json", false, "JSON inventory")
 	showVersion := flags.Bool("version", false, "show version")
 	deadline := flags.Duration("timeout", 0, "operation deadline")
 	logLimit := flags.Int64("sim-log-limit", 64<<20, "simulation log limit in bytes")
@@ -101,6 +105,10 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "aak: %v (see aak --help)\n", dispatchErr)
 		return 2
 	}
+	if *jsonList && command != "list" {
+		fmt.Fprintln(stderr, "aak: --json requires list")
+		return 2
+	}
 	switch command {
 	case "help":
 		fmt.Fprint(stdout, usage)
@@ -120,6 +128,17 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 		if modeErr != nil {
 			fmt.Fprintf(stderr, "aak: %v\n", modeErr)
 			return 2
+		}
+		if command == "list" {
+			if !tomlMode {
+				fmt.Fprintln(stderr, "aak: list requires aak.toml")
+				return 2
+			}
+			if *profile != "" {
+				fmt.Fprintln(stderr, "aak: list does not accept --profile")
+				return 2
+			}
+			return listObjects(project, goal, *design, *jsonList, stdout, stderr)
 		}
 		var build config.Configuration
 		scope := buildScope{*design, *profile}
@@ -200,6 +219,14 @@ func dispatch(args []string, showVersion bool) (command, goal string, err error)
 	}
 	command = args[0]
 	switch command {
+	case "list":
+		if len(args) == 2 {
+			switch args[1] {
+			case "designs", "profiles", "tests":
+				return command, args[1], nil
+			}
+		}
+		return "", "", errors.New("list expects designs, profiles or tests")
 	case "help", "version", "init":
 	case "doctor", "check", "dflow", "synth", "sim", "sim-prs", "test", "netlist", "clean":
 		goal = command

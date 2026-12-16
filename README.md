@@ -125,7 +125,7 @@ aak-test:
 
 ## Acknowledgments
 
-This project was developed with assistance from OpenAI Codex.
+This project was developed with assistance from the ChatGPT and DeepSeek families.
 
 ## License
 

@@ -92,14 +92,17 @@ deadline the CLI sends TERM, allows up to 2.5 seconds for shutdown, then sends
 KILL. The CLI also stops remaining group members on Make exit and reaps adopted
 orphans. A simulator failure or log overflow stops the monitored simulator
 through its timer, and remaining members of the group are collected at Make
-exit. After child exit the supervisor allows 250 ms for output to drain.
-If a destination write is pending at that point, it allows up to 3 seconds
-total for draining, subject to the command deadline. A drain timeout fails
-the invocation. An open pipe or a slow receiver can cause it. The supervisor
-cannot interrupt an arbitrary blocked writer. A process that
-actively leaves the group (for example, with `setsid`) may survive. The size
-limit applies to each captured `sim.log`. Build artifacts, other tool-written
-files and accumulated logs across runs have their own disk footprint.
+exit. After observing child exit, the supervisor initially waits up to 250 ms
+for output to drain. If a destination write is active or queued at that point,
+the initial drain wait can extend to 3 seconds total, subject to the command
+deadline. Process cleanup then has its own waits, including up to 250 ms for
+output copying before the read ends close. A drain timeout fails the invocation.
+An open pipe or a slow receiver can cause it. An arbitrary blocked destination
+writer can keep the output-copy goroutine blocked after the supervisor returns.
+A process that actively leaves the group (for example, with `setsid`) may
+survive. The size limit applies to each captured `sim.log`. Build artifacts,
+other tool-written files and accumulated logs across runs have their own disk
+footprint.
 
 ### ACT configuration
 
@@ -119,12 +122,17 @@ in a later stage. List all nested include files in `CONFIG_DEPS` so editing
 them invalidates dependent build artifacts. `CONFIG_DEPS` adds Make
 prerequisites. ACT loads the files through the project's include directives.
 
-AAK separates builds by `ACT_HOME`, `CAD_HOME`, `ACT_TECH` and the ordered
-project search path derived from `ACT_PATH`. Keep these settings and external
-libraries fixed for reproducible builds. Make tracks edits by modification
-time for imports and configuration files reported by `adepend`. Declare
-additional external files, including stage-specific CAD configuration, in
-`CONFIG_DEPS`.
+The build fingerprint includes the Make values of `ACT_HOME`, `CAD_HOME` and
+`ACT_TECH`, the Make origins of `CAD_HOME` and `ACT_TECH`, and the ordered
+absolute project search path derived from `ACT_PATH`. It also includes the
+embedded rules, build settings, metadata for selected tool executables and
+for files under `ACT_HOME/conf`, `ACT_HOME/lib` and `ACT_HOME/act`, and the
+contents of `ACT_HOME/actflow_git_rev` when present. The `CAD_HOME` value does
+not cause a separate scan of its directory tree. Make tracks edits by
+modification time for imports and configuration files reported by `adepend`.
+Declare additional external files, including stage-specific CAD configuration,
+in `CONFIG_DEPS`. Keep these settings and external libraries fixed for
+reproducible builds.
 
 Adding a file earlier in an unchanged search path can shadow a tracked file.
 AAK does not scan search directories for new candidates. Run `aak clean`
@@ -137,6 +145,27 @@ configurations installed to check these build inputs and netlist generation.
 
 Run `bash tests/config-regression.sh` from the AAK checkout to verify configuration
 loading and incremental rebuilds against your ACT installation.
+
+## Development verification
+
+From the AAK checkout on Linux or WSL, point `ACT_HOME` at an installed ACT
+toolchain using its absolute path.
+
+~~~sh
+ACT_HOME=/opt/act bash tests/verify.sh
+~~~
+
+Use a local Go toolchain with cgo and a C compiler for the race detector, Bash,
+GNU Make 4.3 or later, and GNU coreutils. The ACT integration regressions need
+`adepend`, `actflat`, `actsim`, `synth2` with its ABC synthesis backend, and
+`prs2net`, with the `generic` and `sky130l` configurations installed under
+`ACT_HOME/conf`.
+
+The script uses `GOTOOLCHAIN=local` and runs Go race tests, `go vet`, the
+simulator-limit regression with a stub toolchain, and the configuration, PRS
+incremental, and build-input regressions against the installed ACT tools.
+Each shell regression retains its own time and file size limits. The script
+reports each result and exits nonzero if any check fails.
 
 ## Use AAK with an existing Makefile
 

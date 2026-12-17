@@ -1,277 +1,634 @@
 # AAK (\_Absense's ACT Kit)
 
-An independently maintained ACT project tool with an embedded GNU Make backend.
+AAK is an independently maintained command-line tool for ACT projects. A project
+is described by one `aak.toml` file. AAK uses GNU Make as an internal build
+backend and the installed ACT tools for compilation, synthesis and simulation;
+projects do not contain or maintain AAK's Make rules.
 
-## Quick start
+## Requirements and building AAK
 
-AAK requires a Linux environment, GNU Make 4.3 or later, and the ACT toolchain.
-Set `ACT_HOME` to the ACT installation directory. [ACT installation guide](https://avlsi.csl.yale.edu/act/doku.php?id=install)
+AAK targets Linux and WSL. The build host and the project machine need:
 
-The module declares Go 1.18 as a candidate minimum. Compatibility with
-Go 1.18 has not been verified. The development toolchain is Go 1.26.11.
-The following command builds for Linux amd64.
+- GNU Make 4.3 or newer, Bash, GNU coreutils and GNU `timeout`;
+- an installed ACT toolchain with `adepend`, `actflat`, `actsim`, `synth2`,
+  `dflowmap` and `prs2net` as needed by the selected flow and operations;
+- Go to build AAK. The module declares Go 1.18 as a candidate minimum; the
+  development toolchain is Go 1.26.11. Compatibility with Go 1.18 has not been
+  verified.
+
+From an AAK source checkout, build an independent binary with cgo disabled:
 
 ~~~sh
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/aak .
+CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o /tmp/aak .
 ~~~
 
-Put the resulting executable on `PATH` or invoke it by its absolute path.
+Put the resulting executable on `PATH`, or invoke it by absolute path. There is
+no release installer yet.
+
+Point `ACT_HOME` at the absolute path of the ACT installation. AAK adds
+`$ACT_HOME/bin` to the tool search path used by its Make backend:
 
 ~~~sh
 export ACT_HOME=/path/to/act-install
-aak --project-dir ./example init
-aak --project-dir ./example doctor
-aak --project-dir ./example check
-aak --project-dir ./example test
-aak --project-dir ./example test main_test
 ~~~
 
-The example project includes a CHP test and a post-synthesis PRS test.
-`aak --help` lists the commands and `aak --version` prints the embedded backend's
-SHA-256 alongside the CLI version. The generated project needs only its ACT
-files and `aak.config.mk`.
+Project directories, `ACT_HOME`, the AAK cache directory and other build paths
+must use ordinary ASCII filename characters (`A-Z a-z 0-9 _ . / + @ ~ -`) and
+must be absolute where a path is required. Avoid whitespace, Make
+metacharacters and colons in those paths. AAK caches its embedded rules at
+`${XDG_CACHE_HOME:-$HOME/.cache}/aak/backend/<sha256>/Makefile.aak`; set
+`XDG_CACHE_HOME` to choose another cache root. `aak --version` prints the CLI
+version and the embedded backend's SHA-256.
+
+## Quick start
+
+Create and inspect a new project:
+
+~~~sh
+aak --project-dir ./example init
+cd example
+aak doctor
+aak check
+aak synth
+aak sim
+aak sim-prs
+aak test --all
+~~~
+
+`aak init` creates this minimal project:
+
+~~~text
+.gitignore
+aak.toml
+src/main.act
+tests/main_test.act
+tests/main_prs_test.act
+~~~
+
+The design in `src/main.act` is a small CHP circuit. `tests/main_test.act` is a
+CHP test, and `tests/main_prs_test.act` is a post-synthesis PRS test. The
+generated `aak.toml` registers both tests and selects `dut = "ptype"` for the
+PRS template. `aak check` elaborates the design, `aak synth` synthesizes it to
+PRS, `aak sim` runs the CHP test, `aak sim-prs` runs the PRS test, and
+`aak test --all` runs all registered tests. `aak synth` prints the path of the
+main synthesized product.
+
+`init` refuses to overwrite any file it would generate, requires `src` and
+`tests` to be real directories when they already exist, and validates the
+project path before creating anything. It creates only the files listed above;
+there is no generated Makefile or legacy configuration file.
 
 Pass `--project-dir DIR` before the command. Relative values resolve from the
-caller's current directory, which is also the default project directory.
-AAK runs Make in the resolved project root. For legacy projects, Make reads
-`aak.config.mk` there and applies the existing project-relative path rules.
-Use projects whose Make configuration you trust, since GNU Make evaluates
-the file as code.
+caller's current directory, which is also the default project directory. AAK
+runs Make in the resolved project root and resolves configuration paths from
+that root.
 
-AAK releases the embedded rules under
-`${XDG_CACHE_HOME:-$HOME/.cache}/aak/backend/<sha256>/Makefile.aak`.
-Use absolute paths with ordinary filename characters for the project and cache
-directories, and avoid whitespace, Make metacharacters, and colons in build
-paths. To use another cache directory, set `XDG_CACHE_HOME`.
+## Project configuration
 
-## Your design
+`aak.toml` lives in the project root and is the only supported project
+configuration entry. `schema_version = 1` is required. Unknown fields, duplicate
+keys and invalid references are errors, and diagnostics identify the config
+file, field and related object.
 
-Set `SOURCE`, `TOP`, and `FLOW` in `aak.config.mk`. Use ACT `import` statements
-to load additional source files.
+The generated configuration is a complete example of explicit design and test
+registration:
 
-Put tests in `tests/` and name them `<name>_test.act`. Give each test's
-top-level process the same name as the file, omitting the `.act` extension.
-Call `log("ACT_TEST_PASS")` after checking the expected results. For PRS
-tests, use `<name>_prs_test.act`. These tests can import `aak_dut.act` to
-load the selected implementation.
+~~~toml
+# AAK project configuration. See the AAK README for the field reference.
+schema_version = 1
 
-To generate a SPICE netlist, set `NETLIST_TECH` to the name of an installed ACT
-technology or the absolute path to an ACT technology configuration directory.
+[designs.main]
+source = "src/main.act"
+top = "main"
+flow = "chp"
+sim_test = "main_test"
+prs_test = "main_prs_test"
 
-For example, set `NETLIST_TECH = sky130l` in `aak.config.mk` and run `aak netlist`.
-With an absolute directory, each `netlist` invocation reruns `prs2net` because
-`adepend` does not see its `-T` selection. Upstream products still use normal
-incremental rules. If the technology also affects earlier stages, list those
-external inputs in `CONFIG_DEPS`. Pin the directory contents and included
-files to reproduce a build. AAK neither snapshots them nor assigns a new
-output path for edits at the same location.
+[tests.main_test]
+design = "main"
+source = "tests/main_test.act"
 
-Legacy projects write build outputs and simulation logs to `build/aak/`.
-Run `aak clean` to remove that directory. Both `build` and `build/aak` must be
-real directories if present.
+[tests.main_prs_test]
+design = "main"
+source = "tests/main_prs_test.act"
+dut = "ptype"
+~~~
 
-AAK prints one PASS line per successful test. On failure it reports the reason,
-the run's own `sim.log` path and up to the last 4096 bytes of simulator output.
-The log combines simulator stdout and stderr and is capped at 64 MiB
-(67,108,864 bytes) per run. Use `--sim-log-limit BYTES` before the command to
-set a different positive limit. An attempt to write past the limit fails the
-test, including when the log already contains `ACT_TEST_PASS`. Logs from
-separate runs have distinct paths. Use `aak clean` to remove accumulated runs
-when no builds or tests are active.
+### Top-level objects
 
-`SIM_TIMEOUT` in `aak.config.mk` defaults to `30s` and covers each simulator
-invocation. It uses GNU `timeout` duration syntax and sends KILL two seconds
-after TERM if the simulator is still running. A value of `0` disables that
-timer. The separate `--timeout DURATION` option starts before project and
-configuration loading and covers the Make invocation, including dependency
-work and synthesis. It defaults to `15m` for
-`sim`, `sim-prs` and `test`. Other Make targets default to no deadline.
-Pass the option before the command, using a Go duration such as `45s` or
-`5m30s`. Set it to `0` to disable the overall deadline.
-Configuration loading and test discovery use synchronous filesystem calls.
-AAK checks the deadline after selection before acquiring locks or starting Make.
+| Object | Purpose |
+| --- | --- |
+| `schema_version` | Required integer; must be `1`. |
+| `default_design` | Optional default Design name. Without it, the sole Design is used; multiple Designs make the selection ambiguous. |
+| `defaults` | Project-wide option defaults. |
+| `designs` | Table of Design definitions, keyed by Design name. |
+| `profiles` | Table of Profile definitions, keyed by Profile name. `default` is built in and cannot be declared. |
+| `tests` | Table of test registrations, keyed by test ID. |
+| `discovery` | Optional array of test discovery rules (`[[discovery]]`). |
 
-The CLI uses a Linux process group for each Make invocation. The simulation
-timer runs in foreground mode within that group. On cancellation or a command
-deadline the CLI sends TERM, allows up to 2.5 seconds for shutdown, then sends
-KILL. The CLI also stops remaining group members on Make exit and reaps adopted
-orphans. A simulator failure or log overflow stops the monitored simulator
-through its timer, and remaining members of the group are collected at Make
-exit. After observing child exit, the supervisor initially waits up to 250 ms
-for output to drain. If a destination write is active or queued at that point,
-the initial drain wait can extend to 3 seconds total, subject to the command
-deadline. Process cleanup then has its own waits, including up to 250 ms for
-output copying before the read ends close. A drain timeout fails the invocation.
-An open pipe or a slow receiver can cause it. An arbitrary blocked destination
-writer can keep the output-copy goroutine blocked after the supervisor returns.
-A process that actively leaves the group (for example, with `setsid`) may
-survive. The size limit applies to each captured `sim.log`. Build artifacts,
-other tool-written files and accumulated logs across runs have their own disk
+Design and Profile names are single ASCII segments matching
+`[A-Za-z_][A-Za-z0-9_-]*`. Test IDs are one or more such segments joined by
+`/`; they are unique and matched case-sensitively. Quote a test ID containing
+`/` in TOML, for example `[tests."cpu/vector"]`.
+
+### Design, Profile and test fields
+
+A Design accepts:
+
+| Field | Meaning |
+| --- | --- |
+| `source` | ACT entry source file. Default `src/main.act`. Additional sources are loaded by ACT `import` statements. |
+| `top` | Top-level ACT process. Default `main`. |
+| `flow` | `chp`, `dataflow` or `prs`. Default `chp`. |
+| `profiles` | List of enabled Profile names. Default `["default"]`. |
+| `default_profile` | Optional Profile used when none is selected. Must be enabled by the Design. |
+| `sim_test` | Optional default CHP test ID for this Design. |
+| `prs_test` | Optional default PRS test ID for this Design. |
+
+A Profile contains the same build and simulation options as a Design's options
+(listed below). A Design also accepts those options directly. `defaults` accepts
+the same option table.
+
+A test is registered with `[tests."ID"]`:
+
+| Field | Meaning |
+| --- | --- |
+| `source` | Required ACT test source file. |
+| `design` | Owning Design. It may be omitted only when the project has exactly one Design. |
+| `top` | Test top-level process. Default is the source filename without `.act`. The ACT top-level process should use this name. |
+| `model` | `chp` or `prs`. Default is `prs` for a source ending in `_prs_test.act`, otherwise `chp`. |
+| `profile` | Optional fixed Profile for this test. It must be enabled by the owning Design. |
+| `dut` | PRS DUT binding: `import` (default) or `ptype`. Use `ptype` when the test takes the DUT as a process type template parameter. |
+| `sim` | Optional native `.sim` command file passed to `actsim`. Without it AAK generates default simulator commands. |
+| `inputs` | Optional list of `{ source, target }` external input files, described below. |
+| `sim_flags`, `sim_timeout` | Simulation options overriding the selected Design/Profile for this test. |
+
+The test top-level process should call `log("ACT_TEST_PASS")` after its checks
+pass. `import` PRS tests can import `aak_dut.act` to load the selected
+synthesized DUT. AAK creates a fresh wrapper for `ptype` binding and exposes the
+test under `bench` for native simulator command scripts.
+
+### Options
+
+These fields are accepted in `defaults`, `[designs.NAME]` and `[profiles.NAME]`.
+Tests accept only `sim_flags` and `sim_timeout`.
+
+| Field | Value / default |
+| --- | --- |
+| `synth_mode` | `ring` (default) or `decomp`. Decomposition runs before ring synthesis. |
+| `channel` | Synthesis channel name. Default `bd`. |
+| `synth_flags` | Array of synthesizer arguments. Default `["-E", "abc"]`. |
+| `decomp_flags` | Array of decomposition arguments. Default `["-O"]`. |
+| `act_flags` | Array of arguments passed to ACT tools. Default empty. |
+| `dflow_flags` | Array of `dflowmap` arguments. Default empty. |
+| `netlist_flags` | Array of `prs2net` arguments. Default empty. |
+| `sim_flags` | Array of `actsim` arguments. Default empty. |
+| `sim_timeout` | Per-simulator GNU timeout duration. Default `30s`; `0` disables this timer. |
+| `netlist_tech` | ACT technology name or absolute path to a technology configuration directory. Required for `netlist`. |
+| `act_configs` | Array of ACT configuration files, in include order. Default empty. |
+| `config_deps` | Array of additional build inputs for Make dependency tracking. Default empty. |
+| `prs_refine` | Non-negative integer refinement. Derived by default after overrides: `1` for ring, `2` for decomp, `0` for a native `prs` flow. |
+| `prs_top` | Synthesized PRS top process. Derived by default from `top`, `synth_mode` and `decomp_top`. |
+| `decomp_top` | Top process after decomposition. Derived as `decomp_<top>` when possible. |
+
+Tool arguments are TOML string arrays with one argv element per string. AAK
+handles Make expansion and shell quoting; do not add shell quoting around an
+argument. Do not put `-cnf` in tool flags or `ACT_STD_CMDLINE`; use
+`act_configs` instead.
+
+Overrides are applied in this order: built-in defaults, `defaults`, the Design,
+the selected Profile, then the Test's simulation fields. Scalars are replaced;
+arrays are replaced as a whole, and `[]` explicitly clears an inherited array.
+An omitted value inherits. Generated top names and `prs_refine` are derived
+after the override. If a qualified `top` cannot be derived by the default naming
+convention, set `decomp_top` or `prs_top` explicitly.
+
+Relative paths in configuration resolve from the project root. Absolute paths
+are allowed for explicit external dependencies. Paths passed through Make and
+ACT must still contain only the ordinary ASCII filename characters listed
+above.
+
+### Multiple Designs and Profiles
+
+A multi-Design project should make test ownership explicit. For example:
+
+~~~toml
+schema_version = 1
+default_design = "main"
+
+[defaults]
+sim_timeout = "30s"
+
+[designs.main]
+source = "src/main.act"
+top = "main"
+flow = "chp"
+profiles = ["default", "decomp"]
+default_profile = "default"
+sim_test = "main/chp"
+prs_test = "main/prs"
+
+[designs.alt]
+source = "src/alt.act"
+top = "alt"
+flow = "chp"
+profiles = ["default", "split"]
+default_profile = "default"
+
+[profiles.decomp]
+synth_mode = "decomp"
+
+[profiles.split]
+synth_mode = "decomp"
+
+[tests."main/chp"]
+design = "main"
+source = "tests/main_test.act"
+
+[tests."main/prs"]
+design = "main"
+profile = "decomp"
+source = "tests/main_prs_test.act"
+dut = "ptype"
+
+[tests."alt/chp"]
+design = "alt"
+source = "tests/alt_chp_test.act"
+~~~
+
+Use the global options before the command to select a combination:
+
+~~~sh
+aak list designs
+aak --design main list profiles
+aak --design main --profile decomp synth
+aak --design alt --profile split test alt/chp
+aak --design main test
+aak test main/prs
+aak test --all
+~~~
+
+Without `--design`, `default_design` is used, or the sole Design is selected.
+Without `--profile`, a Design's `default_profile` is used, or its sole enabled
+Profile. Unknown or disabled selections are errors.
+
+### Test discovery
+
+With exactly one Design and no `[[discovery]]` rules, AAK discovers
+`tests/*_test.act` non-recursively. Discovery IDs are project-relative paths
+with the leading `tests/` and final `.act` removed. The filename stem is the
+test top. A filename ending in `_prs_test.act` selects PRS; other matches select
+CHP. Files are skipped if a registration already covers the same Design and
+source.
+
+In a multi-Design project, discovery roots and ownership must be explicit.
+`[[discovery]]` rules replace the implicit single-Design default:
+
+~~~toml
+[[discovery]]
+root = "tests/main"
+design = "main"
+recursive = true
+
+[[discovery]]
+root = "tests/alt"
+design = "alt"
+~~~
+
+`root` must be inside the project. `design` is required when there is more than
+one Design. `recursive` defaults to false. Discovery does not follow symbolic
+links. Explicit `[tests."ID"]` registration takes precedence over a discovered
+item with the same Design and source; other duplicate IDs or duplicate discovery
+paths are errors.
+
+## Commands
+
+All options go before the command. The common options are:
+
+| Option | Meaning |
+| --- | --- |
+| `--project-dir DIR` | Project root. Default is the current directory. |
+| `--design NAME`, `--profile NAME` | Select a Design/Profile for the command. Empty names are rejected. |
+| `--timeout DURATION` | Lock wait and operation deadline, using Go duration syntax such as `45s` or `5m30s`. Defaults to no deadline except `sim`, `sim-prs` and `test`, which default to `15m`. `0` disables it. |
+| `--sim-log-limit BYTES` | Positive per-simulation log cap. Default `67108864` (64 MiB). |
+| `--json` | Versioned JSON output, valid only with `list`. |
+
+| Command | Action |
+| --- | --- |
+| `aak init` | Create the minimal example project in the project directory. |
+| `aak doctor` | Check `ACT_HOME` and the tools required by the selected Design's flow and `netlist_tech`. |
+| `aak check` | Parse and elaborate the selected Design. |
+| `aak dflow` | Map an ACT Dataflow Design (`flow = "dataflow"`) to CHP. |
+| `aak synth` | Synthesize the selected Design and print its main product path. |
+| `aak netlist` | Generate a SPICE netlist using `netlist_tech` and print its path. |
+| `aak sim` | Run the selected Design's CHP test. |
+| `aak sim-prs` | Run the selected Design's PRS test. |
+| `aak test [ID\|--all]` | Run one test, the selected Design's tests, or every project test. |
+| `aak clean` | Remove TOML build products, optionally restricted by `--design` and `--profile`. |
+| `aak list designs\|profiles\|tests` | Show project objects without running Make. |
+| `aak help`, `aak --help` | Show commands and options. |
+| `aak version`, `aak --version` | Show the CLI version and Make backend SHA-256. |
+
+The TOML command exit status is `0` on success, `2` for argument, configuration
+or selection errors, and `1` when the selected operation fails. Diagnostics are
+written to standard error.
+
+### Test selection
+
+- `test ID` uses the test's Design; `--design` must agree if present. A fixed
+  Profile on the test takes precedence and conflicts with a different explicit
+  `--profile` are errors.
+- `test` runs the selected Design's tests. Without `--profile`, unbound tests
+  use the Design's default Profile and fixed-profile tests use their own Profile.
+  With an explicit `--profile`, tests fixed to another Profile are excluded.
+- `test --all` takes no test ID, `--design` or `--profile`. It runs each project
+  test once; fixed bindings take precedence, and unbound tests use the Design's
+  default or sole enabled Profile.
+- `sim` uses the Design's `sim_test` for CHP, and `sim-prs` uses `prs_test` for
+  PRS. Without a configured default, exactly one eligible test of that model is
+  required.
+- The complete selection is resolved before any work starts. Empty or ambiguous
+  selections fail. Sets are sorted by Design, effective Profile and full test
+  ID. Execution is serial and stops at the first failure. Each successful test
+  prints `<ID>: PASS`.
+
+### Simulations, logs and limits
+
+Each test runs in a new directory under the combination's build tree. The
+simulator's standard output and error are combined into `sim.log` in that run
+directory. On failure AAK reports the test, Design, Profile, reason, the run's
+`sim.log` path and up to the last 4096 bytes of simulator output.
+
+`--sim-log-limit BYTES` caps each `sim.log`. Writing past the cap fails the
+test, even if the log already contains `ACT_TEST_PASS`. `sim_timeout` covers
+each simulator invocation and uses GNU `timeout` duration syntax; it defaults to
+`30s`, and `0` disables the per-simulator timer. `--timeout` is separate: it
+covers project and configuration loading, lock waits, Make work and all tests of
+the command, and defaults to `15m` for `sim`, `sim-prs` and `test`. Passing
+`--timeout 0` disables the overall deadline. Configuration loading and test
+discovery use synchronous filesystem calls. A cancellation or an already
+expired deadline cannot interrupt a synchronous filesystem call that is still
+in progress: that call must return before AAK can observe the cancellation or
+deadline and fail. AAK checks the shared deadline after selection before
+acquiring locks or starting Make.
+
+The CLI supervises each Make invocation as a Linux process group. Cancellation
+or a command deadline sends TERM, allows a bounded shutdown, then sends KILL and
+reaps remaining group members. A simulator timeout or log overflow stops the
+simulator through the timer and remaining group members are collected when Make
+exits. Output draining is bounded; an open pipe or a slow output receiver can
+cause a drain timeout. A process that deliberately leaves the process group
+(for example with `setsid`) may survive. The log limit applies to each captured
+`sim.log`; build products and accumulated run directories have their own disk
 footprint.
 
 ### ACT configuration
 
-List project configuration files in `ACT_CONFIGS` in include order. AAK uses
-a single ACT configuration entry, with the project includes first and any
-stage settings after them. Synthesis selects its local cache directory, and
-simulation selects its default model and appends the PRS test harness to the
-CHP type table. Move any `-cnf` arguments in tool flags or `ACT_STD_CMDLINE`
-to `ACT_CONFIGS`.
+List project `.conf` files in `act_configs` in include order. AAK passes one ACT
+configuration entry: the project includes first, followed by stage-specific
+settings. Synthesis selects its local cache directory, and simulation selects
+its default model and appends the PRS test harness to the CHP type table. Keep
+`-cnf` out of `act_flags`, `sim_flags` and `ACT_STD_CMDLINE`.
 
-Paths in `ACT_CONFIGS` and `CONFIG_DEPS` can be relative to the project root.
-Use absolute paths for `include` directives inside the configuration files.
-ACT resolves a relative include using its own search path, which can include
-the working directory. AAK runs some tools from stage directories, so a
-relative include that happens to resolve during dependency scanning can fail
-in a later stage. List all nested include files in `CONFIG_DEPS` so editing
-them invalidates dependent build artifacts. `CONFIG_DEPS` adds Make
-prerequisites. ACT loads the files through the project's include directives.
-
-The build fingerprint includes the Make values of `ACT_HOME`, `CAD_HOME` and
-`ACT_TECH`, the Make origins of `CAD_HOME` and `ACT_TECH`, and the ordered
-absolute project search path derived from `ACT_PATH`. It also includes the
-embedded rules, build settings, metadata for selected tool executables and
-for files under `ACT_HOME/conf`, `ACT_HOME/lib` and `ACT_HOME/act`, and the
-contents of `ACT_HOME/actflow_git_rev` when present. The `CAD_HOME` value does
-not cause a separate scan of its directory tree. Make tracks edits by
-modification time for imports and configuration files reported by `adepend`.
-Declare additional external files, including stage-specific CAD configuration,
-in `CONFIG_DEPS`. Keep these settings and external libraries fixed for
-reproducible builds.
-
-Adding a file earlier in an unchanged search path can shadow a tracked file.
-AAK does not scan search directories for new candidates. Run `aak clean`
-after such changes, or create a stamp file, add `CONFIG_DEPS += imports.stamp`
-to `aak.config.mk` and run `touch imports.stamp` whenever resolution can
-change. Clean after restoring inputs with preserved timestamps.
-
-Run `bash tests/build-inputs-regression.sh` with the generic and sky130l ACT
-configurations installed to check these build inputs and netlist generation.
-
-Run `bash tests/config-regression.sh` from the AAK checkout to verify configuration
-loading and incremental rebuilds against your ACT installation.
-
-## TOML builds and cleanup
-
-Use `aak.toml` as the project configuration for `doctor`, `check`, `dflow`,
-`synth` and `netlist`. Pass `--design` and `--profile` before the command to
-select a combination. Keep one configuration file per project. See the
-[configuration architecture](ARCHITECTURE.md#d2-工程对象与配置) for defaults.
-
-TOML builds write to `build/aak-toml/<design>/<profile>/<fingerprint>/`.
-`aak clean` removes the TOML build tree. `aak --design D clean` removes a
-design's products. `aak --design D --profile P clean` removes one combination's
-products. Names can refer to historical products, and a missing subtree is a
-successful no-op. A profile requires an explicit design for cleanup.
-
-Builds acquire a project shared lock, then the combination's exclusive lock.
-Cleanup takes the project exclusive lock for every scope. The lock files live
-in `.aak-locks/` in the resolved project root and survive cleanup. AAK holds
-them through process shutdown and reaping. `--timeout` covers waiting and
-execution. Cancellation while waiting leaves products untouched. Cancellation
-during removal can leave part of the tree for a subsequent `clean` to remove.
-
-## TOML inventories and test selection
-
-~~~sh
-aak list designs
-aak --design cpu list profiles
-aak --project-dir . --json list tests
-~~~
-
-Each list covers the entire project by default. Place `--design D` before
-`list` to show only D, its enabled profiles or its tests. Unknown designs
-are errors. Listing needs no ACT installation, Make, build products or
-generated vectors. Both formats sort by name or full test ID.
-
-Text columns are tab-separated. Designs show name and flow, profiles show
-name, and tests show ID, design, model and fixed profile (`-` if unbound).
-`--json` returns an object with `"version": 1` and one array, possibly empty.
-
-| Array | Fields per item |
-| --- | --- |
-| `designs` | `name`, `flow` |
-| `profiles` | `name`, `designs` (sorted enabling designs within the filter) |
-| `tests` | `id`, `design`, `model`, optional `fixed_profile` (declared binding only) |
-
-With one design, discovery defaults to `tests/*_test.act`. Explicit
-`[[discovery]]` rules replace that default. Set `root` inside the project,
-`design` for multi-design projects and optionally `recursive = true`.
-Discovery skips links. IDs use project-relative paths without the leading
-`tests/` or final `.act`. The filename stem supplies the top, and
-`*_prs_test.act` selects PRS. Other matches use CHP. A `[tests."ID"]` entry
-with the same design and source takes precedence over discovery.
-
-- `test ID` uses the test's design and rejects conflicting bindings.
-  `test` selects a design's tests. An explicit profile excludes tests
-  fixed to a different profile.
-- `test --all` takes no ID, `--design` or `--profile`. It selects each
-  project test once. Fixed bindings take precedence. Unbound tests use
-  the design's default profile or its sole enabled profile.
-- `sim` uses the design's CHP `sim_test`, and `sim-prs` uses its PRS
-  `prs_test`. Without a configured default, exactly one eligible test
-  of the requested model is required.
-- The entire selection must resolve before execution. Empty or ambiguous
-  selections fail. Sets sort by design, effective profile and full ID,
-  in that order. Execution is serial and stops on the first failure.
-
-A registered test can specify `sim = "tests/run.sim"` for native simulator
-commands. PRS tests use `dut = "import"` by default to load the selected DUT
-through `aak_dut.act`. Use `dut = "ptype"` when the test takes the DUT as a
-process type parameter. The generated wrapper imports the selected DUT so the
-test can import its interface independently. Both TOML and legacy wrappers use
-a fresh internal process name per run and expose the test under `bench` for
-native simulator commands.
+Use absolute paths for `include` directives inside configuration files. ACT
+resolves a relative include using its own search path, which can include the
+working directory; AAK runs some tools from stage directories. List nested
+include files and other external build inputs in `config_deps` so editing them
+invalidates dependent artifacts. AAK adds `config_deps` as Make prerequisites;
+ACT still loads the files through the project's includes. A common pattern is:
 
 ~~~toml
-[tests."vectors/read"]
-source = "tests/read_test.act"
-sim = "tests/read.sim"
+[designs.main]
+act_configs = ["conf/project.conf"]
+config_deps = ["conf/leaf.conf"]
+~~~
+
+The build fingerprint includes effective build settings, the ACT configuration
+paths and order, the embedded rules, tool executable metadata, the Make values
+of `ACT_HOME`, `CAD_HOME` and `ACT_TECH`, the Make origins of `CAD_HOME` and
+`ACT_TECH`, the ordered `ACT_PATH` search
+path, and metadata for files under `ACT_HOME/conf`, `ACT_HOME/lib`,
+`ACT_HOME/act` and `ACT_HOME/actflow_git_rev` when present. Test registration,
+generated vectors, simulation-only options and the raw TOML text are not part
+of the synthesis fingerprint. Source files and imports reported by `adepend`
+are tracked by Make using modification times; `config_deps` covers files Make
+cannot discover on its own. Keep these settings and external libraries fixed
+for reproducible builds.
+
+If a file earlier in an unchanged search path can shadow a tracked import, AAK
+does not scan search directories for new candidates. Clean the affected
+products after such a change, or add a stamp file to `config_deps`, touch the
+stamp whenever resolution can change, and clean after restoring inputs with
+preserved timestamps. For a `netlist_tech` specified as an absolute directory,
+each `netlist` invocation reruns `prs2net` because `adepend` does not see its
+`-T` selection; upstream products still use normal incremental rules. AAK
+neither snapshots external technology directories nor assigns a new output
+path for edits at the same location.
+
+## External test vectors
+
+Register input files on a test with `inputs`. Each `source` is a file relative
+to the project root (or an absolute path). Each `target` is a literal relative
+path in the test's run directory; it may contain spaces and subdirectories.
+AAK copies the declared regular files byte-for-byte into each new run directory
+before starting the simulator. A missing or changed input is read again on the
+next run, and input changes do not force synthesis to rerun. Targets cannot
+escape the run directory, collide with one another, or overwrite generated
+files such as `sim.conf`, `aak_dut.act`, `top.act`, `commands` and `sim.log`.
+
+~~~toml
+[tests."alt/vectors"]
+design = "alt"
+source = "tests/alt_vectors_prs_test.act"
+sim = "tests/alt_vectors.sim"
 inputs = [
     { source = "generated/vector 0.txt", target = "_infile_.0" },
-    { source = "generated/expected.txt", target = "expected/output.txt" },
+    { source = "generated/expected.txt", target = "by value/expected output.txt" },
 ]
 ~~~
 
-Generate or update the input files before invoking AAK. Each run copies the
-listed files into its own directory under the combination's build fingerprint
-and test ID. Targets are literal relative paths and may contain spaces or
-subdirectories. A staging failure stops the test before simulation. Completed
-and failed runs have separate directories, with `sim.log` created when the
-simulator starts. Input and simulator command changes reuse existing synthesis
-products. The whole test command, including lock waits, shares one `--timeout`
-budget.
+The ACT simulation code opens the staged files. For example, a configuration
+can name them for the `sim::file` interface:
+
+~~~text
+begin sim
+begin file
+string_table name_table "_infile_.0" "by value/expected output.txt"
+end
+end
+~~~
+
+The test source then uses `sim::file::openr(0)` and `sim::file::openr(1)` to
+read the two files. Generate or update the source files before invoking AAK;
+registration and `aak list` do not require the vector files to exist yet. See
+[tests/init-act-regression.sh](tests/init-act-regression.sh) for a complete
+working example that adds a Design, Profile and external-vector test to a
+generated project.
+
+## Project objects and build products
+
+List objects without an ACT installation, Make or any build products:
+
+~~~sh
+aak list designs
+aak --design main list profiles
+aak list tests
+aak --json list tests
+~~~
+
+Text output is tab-separated. Designs show name and flow; profiles show name;
+tests show ID, Design, model and fixed Profile (`-` when unbound). `--json`
+prints an object with `"version": 1` and one array:
+
+| Array | Item fields |
+| --- | --- |
+| `designs` | `name`, `flow` |
+| `profiles` | `name`, `designs` (sorted enabling Designs within the filter) |
+| `tests` | `id`, `design`, `model`, optional `fixed_profile` |
+
+Lists are sorted by name or full test ID. `--design` before `list` filters the
+inventory. `list` does not accept `--profile`.
+
+Builds and tests use the project-local tree:
+
+~~~text
+build/aak-toml/<design>/<profile>/<fingerprint>/
+~~~
+
+Inside a fingerprint directory you can find products such as `source.d`,
+`checked.act`, `project.conf`, `prs-flat.act`, `design.sp`, and stage
+directories `dflow/`, `decomp/` and `ring/` with `current` symbolic links to
+immutable run directories. Test run directories are under
+`tests/<test-id>/run.*/`, with `sim.log` inside each run that reached the
+simulator. `aak synth` prints the main synthesized product path and `aak netlist`
+prints the netlist path. Successful tests print `<ID>: PASS`; failure output
+includes the log path to inspect.
+
+A build acquires a shared project lock and an exclusive lock for the selected
+Design/Profile combination. Tests within one combination reuse upstream
+products. Locks live in `.aak-locks/` under the project root, outside the
+cleanable tree, and survive `clean`. `--timeout` covers lock waiting as well as
+execution; cancellation while waiting leaves products untouched.
+
+## Cleaning products
+
+~~~sh
+aak clean
+aak --design main clean
+aak --design main --profile decomp clean
+~~~
+
+With no selection, `clean` removes the project's entire `build/aak-toml` tree.
+`--design D clean` removes all Profiles' products for Design D.
+`--design D --profile P clean` removes one combination. `--profile` requires an
+explicit `--design`. Scope names are checked for syntax and need not still be
+declared in `aak.toml`, so products of removed Designs and Profiles can be
+cleaned. A missing subtree is a successful no-op.
+
+Cleanup takes the exclusive project lock. AAK refuses to use symlinks or
+non-directory components for its build and lock paths and removes only the
+selected AAK subtree without following links inside it. Legacy `build/aak`
+products, unrelated files under `build/`, source files, other projects and lock
+files are left alone. Cancellation during removal can leave part of a tree for
+a subsequent `clean`.
+
+## Migrating from `aak.config.mk`
+
+The legacy `aak.config.mk` project entry has been removed. AAK now uses only
+`aak.toml`. If a project still contains `aak.config.mk`, AAK reports that it is
+no longer supported and points to this section; it does not rename, rewrite or
+delete the file or any project artifact. When both `aak.toml` and
+`aak.config.mk` exist, AAK reports the conflict instead of choosing one. GNU
+Make remains the internal backend, but directly invoking `make -f Makefile.aak`
+against project variables is no longer a supported interface.
+
+Migrate manually:
+
+1. Back up the old file and remove it from the active project root. For example,
+   move it outside the project, or rename it to `aak.config.mk.bak` (only the
+   exact filename `aak.config.mk` triggers the rejection).
+2. Create `aak.toml` with `schema_version = 1`, then translate the old settings
+   using the table below. A single-Design project can omit `[designs.*]` and
+   rely on the defaults described above; a project with several Designs or
+   Profiles should declare its Designs, Profiles and tests explicitly.
+3. Translate dynamic Make constructs (`$(if ...)`, conditionals, computed
+   variables, `?=`, `+=`, command-line overrides) by hand into Designs,
+   Profiles and tests. TOML has no Make expression language.
+4. Run `aak list designs`, `aak list tests`, `aak doctor`, `aak check`,
+   `aak synth`, synthesis for each Profile (for example
+   `aak --design NAME --profile NAME synth`), `aak sim`, `aak sim-prs` and
+   `aak test --all`, and compare results with the old workflow.
+5. Keep the old file until the comparison passes. TOML builds write to
+   `build/aak-toml/`; the old `build/aak/` products are not reused and
+   `aak clean` does not remove them. Delete old caches separately after you no
+   longer need them.
+
+| Old `aak.config.mk` value | `aak.toml` replacement |
+| --- | --- |
+| `SOURCE` | `designs.<name>.source` |
+| `TOP` | `designs.<name>.top` |
+| `FLOW` | `designs.<name>.flow` |
+| `SYNTH_MODE` | `synth_mode` in a Profile, Design or `defaults` |
+| `CHANNEL` | `channel` |
+| `SYNTH_FLAGS`, `DECOMP_FLAGS`, `DFLOW_FLAGS`, `ACT_FLAGS`, `NETLIST_FLAGS` | `synth_flags`, `decomp_flags`, `dflow_flags`, `act_flags`, `netlist_flags` as string arrays |
+| `SIM_FLAGS`, `SIM_TIMEOUT` | `sim_flags`, `sim_timeout` |
+| `DECOMP_TOP`, `PRS_TOP`, `PRS_REFINE` | `decomp_top`, `prs_top`, `prs_refine` |
+| `ACT_CONFIGS` | `act_configs`, preserving include order |
+| `CONFIG_DEPS` | `config_deps` |
+| `NETLIST_TECH` | `netlist_tech` (technology name or absolute directory) |
+| `SIM_TEST`, `PRS_TEST` | `designs.<name>.sim_test`, `designs.<name>.prs_test` |
+| `PRS_TEMPLATE_TESTS` | Register each listed test under `[tests."ID"]` with `dut = "ptype"` |
+| `tests/*_test.act` and `tests/*_prs_test.act` discovery | Single-Design default discovery still matches this layout; multi-Design projects need explicit `[[discovery]]` rules or `[tests."ID"]` registrations |
+| Automatically loading `tests/<test-name>.sim` | Not automatic in TOML mode; set `sim = "tests/<test-name>.sim"` on that test |
+
+`PRS_TEMPLATE_TESTS` is the important non-obvious mapping: in TOML mode a PRS
+test defaults to `dut = "import"`. The generated example's PRS test uses a
+`template<ptype(...) DUT>` process and therefore explicitly sets
+`dut = "ptype"`.
+
+The legacy Make target loaded `tests/<test-name>.sim` automatically when that
+file existed beside `tests/<test-name>.act`. TOML mode does not search for a
+same-named `.sim` file, for explicitly registered tests or for discovered
+tests. To retain native simulator commands, set `sim` on the test registration:
+
+~~~toml
+[tests."main/prs"]
+design = "main"
+source = "tests/main_prs_test.act"
+dut = "ptype"
+sim = "tests/main_prs_test.sim"
+~~~
+
+The `sim` path is resolved from the project root; an absolute path is allowed.
+Without `sim`, AAK generates its default simulator commands as before.
 
 ## Development verification
 
 From the AAK checkout on Linux or WSL, point `ACT_HOME` at an installed ACT
-toolchain using its absolute path.
+toolchain:
 
 ~~~sh
-ACT_HOME=/opt/act bash tests/verify.sh
+ACT_HOME=/opt/act GOTOOLCHAIN=local bash tests/verify.sh
 ~~~
 
-Use a local Go toolchain with cgo and a C compiler for the race detector, Bash,
-GNU Make 4.3 or later, and GNU coreutils. The ACT integration regressions need
-`adepend`, `actflat`, `actsim`, `synth2` with its ABC synthesis backend,
-`dflowmap`, and `prs2net`, with the `generic` and `sky130l` configurations installed under
-`ACT_HOME/conf`.
+The verification script uses the local Go toolchain with the race detector
+(requiring cgo and a C compiler on the test host), `go vet`, GNU Make 4.3 or
+newer, Bash, GNU coreutils and the generic and sky130l ACT configurations under
+`ACT_HOME/conf`. The actual ACT regressions need `adepend`, `actflat`, `actsim`,
+`synth2` with its ABC backend, `dflowmap` and `prs2net`.
 
-The script uses `GOTOOLCHAIN=local` and runs Go race tests, `go vet`,
-simulator-limit, TOML lock and cleanup, and TOML test execution regressions
-with stub tools. It also runs configuration, PRS incremental, build-input,
-TOML build and TOML test execution regressions against the installed ACT tools.
-Each shell regression retains its own time and file size limits. The script
-reports each result and exits nonzero if any check fails.
+The checks cover configuration loading and incremental builds, simulation
+resource limits, PRS incremental rebuilds, toolchain environment and external
+technology inputs, TOML locking and cleanup, TOML test execution with mock tools,
+TOML test execution against real ACT, the generated-project workflow against
+real ACT, ptype wrappers, Go race tests and `go vet`. Each shell regression has
+its own time and file-size limits and reports its result; `verify.sh` exits
+nonzero if any check fails.
 
-## Use AAK with an existing Makefile
+A standalone cgo-disabled build can be checked separately:
 
-Add this target to your project's Makefile.
-
-~~~makefile
-.PHONY: aak-test
-aak-test:
-	aak --project-dir "$(CURDIR)" test
+~~~sh
+CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o /tmp/aak .
 ~~~
 
 ## Acknowledgments
@@ -283,4 +640,5 @@ This project was developed with assistance from the ChatGPT and DeepSeek familie
 AAK is available under the MIT License. [MIT license text](LICENSE)
 
 The ACT toolchain and its libraries are subject to their respective upstream
-licenses.
+licenses. The embedded TOML parser is `github.com/BurntSushi/toml` v1.6.0; its
+license is recorded in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

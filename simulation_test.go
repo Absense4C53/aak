@@ -18,24 +18,14 @@ func TestSimulationProtection(t *testing.T) {
 			t.Skip(err)
 		}
 	}
+	for _, name := range []string{"ACT_STD_CMDLINE", "ACT_PATH", "ACT_TECH", "CAD_HOME"} {
+		t.Setenv(name, "")
+	}
 	root := t.TempDir()
 	binary := filepath.Join(root, "aak")
 	if out, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build CLI: %v\n%s", err, out)
 	}
-	project := filepath.Join(root, "project")
-	if err := os.Mkdir(project, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := initProject(project); err != nil {
-		t.Fatal(err)
-	}
-	cfg := filepath.Join(project, "aak.config.mk")
-	config, err := os.ReadFile(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeTestFile(t, cfg, string(config)+"\nSIM_TIMEOUT = 0.2s\n", 0644)
 	act := filepath.Join(root, "act")
 	if err := os.MkdirAll(filepath.Join(act, "bin"), 0755); err != nil {
 		t.Fatal(err)
@@ -63,7 +53,28 @@ case "$MODE" in
 esac
 `, 0755)
 
-	makeCommand := func(t *testing.T, mode, limit, ready string, flags ...string) *exec.Cmd {
+	newProject := func(t *testing.T, name, timeout string) string {
+		t.Helper()
+		project := filepath.Join(root, name)
+		if err := os.Mkdir(project, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := initProject(project); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(project, "aak.toml")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated := strings.Replace(string(data), "[designs.main]\n", "[designs.main]\nsim_timeout = \""+timeout+"\"\n", 1)
+		if updated == string(data) {
+			t.Fatal("template has no main design table")
+		}
+		writeTestFile(t, path, updated, 0644)
+		return project
+	}
+	makeCommand := func(t *testing.T, project, mode, limit, ready string, flags ...string) *exec.Cmd {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		t.Cleanup(cancel)
@@ -88,8 +99,9 @@ esac
 		{"held", "128", "output drain timed out", 25},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			project := newProject(t, "project-"+tc.name, "0.2s")
 			ready := filepath.Join(root, "ready-"+tc.name)
-			out, err := makeCommand(t, tc.name, tc.limit, ready).CombinedOutput()
+			out, err := makeCommand(t, project, tc.name, tc.limit, ready).CombinedOutput()
 			if tc.diagnostic == "" {
 				if err != nil || string(out) != "main_test: PASS\n" {
 					t.Fatalf("expected summary: %v, %q", err, out)
@@ -99,7 +111,7 @@ esac
 				bytes.Contains(out, []byte("main_test: PASS")) {
 				t.Fatalf("expected bounded failure for %s: %v, %q", tc.name, err, out)
 			}
-			logs, err := filepath.Glob(filepath.Join(project, "build/aak/*/tests/main_test/current/sim.log"))
+			logs, err := filepath.Glob(filepath.Join(project, "build/aak-toml/main/default/*/tests/main_test/run.*/sim.log"))
 			if err != nil || len(logs) != 1 {
 				t.Fatalf("log paths: %v, %v", logs, err)
 			}
@@ -113,11 +125,23 @@ esac
 		})
 	}
 
-	// These runs share a project and a test name, but their limits and logs
-	// must remain independent even as both publish the current symlink.
+	// Different profiles may run the same test concurrently; their limits and
+	// logs must remain independent.
 	t.Run("parallel", func(t *testing.T) {
-		good := makeCommand(t, "long", "16384", "")
-		bad := makeCommand(t, "flood", "64", "")
+		project := newProject(t, "project-parallel", "0.2s")
+		writeTestFile(t, filepath.Join(project, "aak.toml"), `schema_version = 1
+[designs.main]
+source = "src/main.act"
+top = "main"
+flow = "chp"
+profiles = ["default", "fast", "slow"]
+sim_test = "main_test"
+sim_timeout = "0.2s"
+[profiles.fast]
+[profiles.slow]
+`, 0644)
+		good := makeCommand(t, project, "long", "16384", "", "--profile", "fast")
+		bad := makeCommand(t, project, "flood", "64", "", "--profile", "slow")
 		var goodOut bytes.Buffer
 		good.Stdout, good.Stderr = &goodOut, &goodOut
 		if err := good.Start(); err != nil {
@@ -131,9 +155,9 @@ esac
 			t.Fatalf("parallel failure: %v, %s", badErr, badOut)
 		}
 		for _, line := range strings.Split(string(badOut), "\n") {
-			const prefix = "main_test: FAIL (see "
-			if strings.HasPrefix(line, prefix) {
-				info, err := os.Stat(strings.TrimSuffix(strings.TrimPrefix(line, prefix), ")"))
+			const marker = "(log: "
+			if i := strings.Index(line, marker); i >= 0 && strings.HasSuffix(line, ")") {
+				info, err := os.Stat(strings.TrimSuffix(line[i+len(marker):], ")"))
 				if err != nil || info.Size() != 64 {
 					t.Fatalf("immutable log path: %v, %v", info, err)
 				}
@@ -143,18 +167,18 @@ esac
 		t.Fatalf("no failure log path in %s", badOut)
 	})
 
-	writeTestFile(t, cfg, string(config)+"\nSIM_TIMEOUT = 0\n", 0644)
 	for _, name := range []string{"deadline", "cancel"} {
 		t.Run(name, func(t *testing.T) {
+			project := newProject(t, "project-"+name, "0")
 			ready := filepath.Join(root, "ready-"+name)
 			if name == "deadline" {
-				out, err := makeCommand(t, "block", "128", ready, "--timeout=1s").CombinedOutput()
+				out, err := makeCommand(t, project, "block", "128", ready, "--timeout=1s").CombinedOutput()
 				if err == nil || !bytes.Contains(out, []byte("deadline exceeded")) ||
 					!bytes.Contains(out, []byte("/sim.log")) || bytes.Contains(out, []byte("main_test: PASS")) {
 					t.Fatalf("deadline: %v, %s", err, out)
 				}
 			} else {
-				cmd := makeCommand(t, "block", "128", ready)
+				cmd := makeCommand(t, project, "block", "128", ready)
 				var out bytes.Buffer
 				cmd.Stdout, cmd.Stderr = &out, &out
 				if err := cmd.Start(); err != nil {

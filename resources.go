@@ -14,7 +14,7 @@ var backendRules []byte
 
 var backendID = fmt.Sprintf("%x", sha256.Sum256(backendRules))
 
-//go:embed .gitignore aak.config.mk src/main.act tests/main_test.act tests/main_prs_test.act
+//go:embed .gitignore aak.toml src/main.act tests/main_test.act tests/main_prs_test.act
 var templates embed.FS
 
 func releaseBackend() (string, error) {
@@ -71,7 +71,7 @@ func verifyBackend(file string, data []byte) (string, error) {
 }
 
 func initProject(project string) (err error) {
-	files := []string{".gitignore", "src/main.act", "tests/main_test.act", "tests/main_prs_test.act", "aak.config.mk"}
+	files := []string{".gitignore", "aak.toml", "src/main.act", "tests/main_test.act", "tests/main_prs_test.act"}
 	var missingDirs []string
 	for _, subdir := range []string{"src", "tests"} {
 		dir := filepath.Join(project, subdir)

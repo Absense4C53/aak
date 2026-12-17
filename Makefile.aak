@@ -1,21 +1,14 @@
-.DEFAULT_GOAL := all
+# Internal GNU Make backend. The CLI generates a TOML build plan and passes
+# it before this file; invoking this backend directly is not supported.
+.DEFAULT_GOAL := doctor
 .SHELLFLAGS := -eu -c
 aak_makefile := $(lastword $(MAKEFILE_LIST))
-ifeq ($(origin aak_plan),override)
-override aak_toml := 1
-override aak_config_prereq :=
-override aak_rules_prereq :=
+ifneq ($(origin aak_plan),override)
+$(error The AAK Make backend is internal; run the aak command instead)
+endif
 ifneq ($(origin ACT_STD_CMDLINE),undefined)
 override ACT_STD_CMDLINE := $(value ACT_STD_CMDLINE)
 endif
-else
-override aak_toml :=
-override aak_build_dir := build/aak
-include aak.config.mk
-override aak_config_prereq := aak.config.mk
-override aak_rules_prereq := $(aak_makefile)
-endif
-SIM_TIMEOUT ?= 30s
 
 ifeq ($(filter grouped-target,$(.FEATURES)),)
 $(error GNU Make 4.3 or newer is required)
@@ -25,28 +18,21 @@ $(error Set FLOW to chp, dataflow or prs and SYNTH_MODE to ring or decomp)
 endif
 ifneq ($(filter netlist,$(MAKECMDGOALS)),)
 ifeq ($(strip $(NETLIST_TECH)),)
-$(error Set NETLIST_TECH in aak.config.mk or on the command line. Use an ACT technology name or an absolute configuration directory)
-endif
-endif
-ifneq ($(filter clean,$(MAKECMDGOALS)),)
-ifneq ($(filter-out clean doctor help,$(MAKECMDGOALS)),)
-$(error Run make clean separately from build and test goals)
+$(error Set netlist_tech in aak.toml for netlist generation)
 endif
 endif
 
-ifneq ($(filter-out doctor help,$(or $(MAKECMDGOALS),all)),)
-ifneq ($(aak_toml),)
+ifneq ($(filter-out doctor,$(or $(MAKECMDGOALS),doctor)),)
 aak_design_dir := $(patsubst %/,%,$(dir $(aak_build_dir)))
 aak_product_root := $(patsubst %/,%,$(dir $(aak_design_dir)))
-endif
-invalid_build_dirs := $(shell for dir in build $(if $(aak_toml),'$(aak_product_root)' '$(aak_design_dir)') '$(aak_build_dir)'; do \
+invalid_build_dirs := $(shell for dir in build '$(aak_product_root)' '$(aak_design_dir)' '$(aak_build_dir)'; do \
 	if test -L "$$dir" || { test -e "$$dir" && ! test -d "$$dir"; }; then printf '%s\n' "$$dir"; fi; done)
 ifneq ($(invalid_build_dirs),)
 $(error Build paths must be real directories: $(invalid_build_dirs))
 endif
 endif
 
-tool_path := $(if $(ACT_HOME),$(ACT_HOME)/bin:)$(if $(aak_toml),$(value PATH),$(PATH))
+tool_path := $(if $(ACT_HOME),$(ACT_HOME)/bin:)$(value PATH)
 export ACT_HOME
 export PATH := $(tool_path)
 empty :=
@@ -56,67 +42,31 @@ project_path := $(subst $(space),:,$(abspath . $(subst :, ,$(ACT_PATH))))
 act_config_includes = printf '%s\n' $(foreach cfg,$(ACT_CONFIGS),$(call quote,include "$(abspath $(cfg))"))
 source := $(abspath $(SOURCE))
 
-tests := $(if $(aak_toml),,$(basename $(notdir $(wildcard tests/*_test.act))))
-chp_tests := $(filter-out %_prs_test,$(tests))
-prs_tests := $(filter %_prs_test,$(tests))
-test_goals := $(addprefix test-,$(tests))
-chp_goals := $(if $(aak_toml),$(aak_plan_chp),$(addprefix test-,$(chp_tests)))
-prs_goals := $(if $(aak_toml),$(aak_plan_prs),$(addprefix test-,$(prs_tests)))
+chp_goals := $(aak_plan_chp)
+prs_goals := $(aak_plan_prs)
 mapped_chp_goals := $(if $(filter dataflow,$(FLOW)),$(chp_goals))
-sim_goal := test-$(SIM_TEST)
-sim_prs_goal := test-$(PRS_TEST)
 
-unknown_tests := $(filter-out $(test_goals),$(filter test-%,$(MAKECMDGOALS)))
-ifneq ($(unknown_tests),)
-$(error Unknown test target: $(unknown_tests))
-endif
-
-.PHONY: all help doctor check sim dflow synth sim-prs test netlist clean $(test_goals)
-all: test
-sim: $(sim_goal)
-sim-prs: $(sim_prs_goal)
-test: $(test_goals)
-	@test -n '$(tests)' || { echo 'No tests matching tests/*_test.act' >&2; exit 1; }
-
-help:
-	@printf '%s\n' \
-		'Run make -f $(aak_makefile) <target> from the project directory.' \
-		'  doctor           Check the ACT toolchain and ACT_HOME' \
-		'  check            Parse and elaborate the selected ACT design' \
-		'  sim              Run the selected behavioral simulation' \
-		'  dflow            Map ACT Dataflow to CHP' \
-		'  synth            Synthesize the design to PRS' \
-		'  sim-prs          Run the selected PRS simulation' \
-		'  test             Run all discovered tests (default)' \
-		'  test-<name>      Run tests/<name>.act' \
-		'  netlist          Generate a SPICE netlist for NETLIST_TECH' \
-		'  clean            Remove $(aak_build_dir)/' \
-		'Edit aak.config.mk to choose the design, tests, and build options.' \
-		'Example command   make -f $(aak_makefile) netlist NETLIST_TECH=sky130l'
+.PHONY: doctor check dflow synth netlist $(chp_goals) $(prs_goals)
 
 doctor:
 	@test -d $(call quote,$(ACT_HOME)/act) && test -n $(call quote,$(ACT_HOME)) || { echo 'Set ACT_HOME to an installed ACT toolchain' >&2; exit 1; }
 	@for tool in adepend actflat actsim timeout $(if $(filter-out prs,$(FLOW)),synth2) $(if $(filter dataflow,$(FLOW)),dflowmap) \
-		$(if $(and $(aak_toml),$(NETLIST_TECH)),prs2net); do \
+		$(if $(NETLIST_TECH),prs2net); do \
 		command -v "$$tool" || { echo "Missing tool: $$tool" >&2; exit 1; }; \
 	done
 	@if test -f $(call quote,$(ACT_HOME)/actflow_git_rev); then cat $(call quote,$(ACT_HOME)/actflow_git_rev); fi
 
-clean:
-	$(if $(aak_toml),$(error TOML cleanup is not implemented))
-	rm -rf -- '$(aak_build_dir)'
-
-ifneq ($(filter-out clean doctor help,$(or $(MAKECMDGOALS),all)),)
+ifneq ($(filter-out doctor,$(or $(MAKECMDGOALS),doctor)),)
 
 ifneq ($(filter -cnf -cnf=%,$(ACT_STD_CMDLINE)),)
-$(error Remove -cnf from ACT_STD_CMDLINE and list project configurations in ACT_CONFIGS)
+$(error Remove -cnf from ACT_STD_CMDLINE and list project configurations in act_configs)
 endif
 
 # Pass the entry file and optional command prefix. Check the expanded tool arguments.
-run_act = $(if $(aak_toml),aak_nl=$$(printf '\n_'); aak_nl=$${aak_nl%_};) aak_act() { \
+run_act = aak_nl=$$(printf '\n_'); aak_nl=$${aak_nl%_}; aak_act() { \
 	entry=$$1; tool=$$2; shift 2; \
 	for arg do case "$$arg" in -cnf|-cnf=*) \
-		printf 'AAK: %s received %s in extra arguments. Use ACT_CONFIGS for configuration files.\n' "$$tool" "$$arg" >&2; \
+		printf 'AAK: %s received %s in extra arguments. Use act_configs for configuration files.\n' "$$tool" "$$arg" >&2; \
 		return 2;; \
 	esac; done; \
 	if test -n "$$entry"; then set -- "-cnf=$$entry" "$$@"; fi; \
@@ -128,7 +78,7 @@ key_vars := SOURCE TOP FLOW SYNTH_MODE CHANNEL DECOMP_TOP PRS_TOP PRS_REFINE \
 	ACT_HOME CAD_HOME ACT_TECH ACT_STD_CMDLINE ACT_CONFIGS CONFIG_DEPS ACT_FLAGS SYNTH_FLAGS DECOMP_FLAGS \
 	DFLOW_FLAGS NETLIST_TECH NETLIST_FLAGS
 key := $(shell PATH=$(call quote,$(tool_path)); export PATH; \
-	{ printf '$(if $(aak_toml),%s\0,%s\n)' $(foreach var,$(key_vars),$(call quote,$(var)=$($(var)))) $(call quote,$(project_path)) $(if $(aak_toml),$(call quote,$(tool_path))); \
+	{ printf '%s\0' $(foreach var,$(key_vars),$(call quote,$(var)=$($(var)))) $(call quote,$(project_path)) $(call quote,$(tool_path)); \
 	  printf '%s\n' 'CAD_HOME:$(origin CAD_HOME)' 'ACT_TECH:$(origin ACT_TECH)'; \
 	  sha256sum < $(call quote,$(aak_makefile)); \
 	  for tool in adepend actflat actsim synth2 dflowmap prs2net yosys abc; do \
@@ -139,7 +89,7 @@ key := $(shell PATH=$(call quote,$(tool_path)); export PATH; \
 		if test -n $(call quote,$(ACT_HOME)) && test -d "$$dir"; then \
 			find -L "$$dir" -type f -printf '%p %s %T@ %C@\n' | LC_ALL=C sort; \
 		fi; \
-	  done; } | sha256sum | cut -c1-$(if $(aak_toml),64,16))
+	  done; } | sha256sum | cut -c1-64)
 ifeq ($(key),)
 $(error Unable to fingerprint the ACT build configuration)
 endif
@@ -159,7 +109,6 @@ ring_input := $(if $(filter decomp,$(SYNTH_MODE)),$(decomp)/design.act,$(chp_inp
 prs_input := $(if $(filter prs,$(FLOW)),$(source),$(ring)/design.act)
 design_products := $(if $(filter prs,$(FLOW)),$(deps),$(ring_outputs))
 
-ifneq ($(aak_toml),)
 # Validate the cache before reading an included dependency file or writing
 # products. Only stage publication links may be symlinks in these paths.
 invalid_cache_paths := $(shell \
@@ -183,35 +132,29 @@ ifneq ($(invalid_cache_paths),)
 $(error Unsafe TOML build paths: $(invalid_cache_paths))
 endif
 report_products = @printf '%s\n' $(foreach product,$(1),$(call quote,$(product))) > '$(aak_report)'
-endif
 
 ifneq ($(project_config),)
-$(project_config): $(aak_rules_prereq)
+$(project_config):
 	@mkdir -p '$(@D)'; tmp=$$(mktemp '$@.XXXXXX'); trap 'rm -f -- "$$tmp"' EXIT; \
 	$(act_config_includes) >"$$tmp"; mv -f -- "$$tmp" '$@'
 endif
 
 # adepend reports transitive imports. Empty rules let it rescan a removed import.
-$(deps): $(source) $(aak_rules_prereq) $(aak_config_prereq) $(project_config) $(ACT_CONFIGS) $(CONFIG_DEPS)
+$(deps): $(source) $(project_config) $(ACT_CONFIGS) $(CONFIG_DEPS)
 	@mkdir -p '$(@D)'; tmp=$$(mktemp '$@.XXXXXX'); \
 	trap 'rm -f -- "$$tmp" "$$tmp.imports" "$$tmp.config"' EXIT; \
 	export ACT_PATH=$(call quote,$(project_path)); \
 	$(call run_act,$(project_config)) adepend $(ACT_FLAGS) -Vconfig '$(source)' \
 		>"$$tmp.imports" 2>"$$tmp.config" || { cat "$$tmp.config" >&2; exit 1; }; \
 	{ sed '1s/^[^:]*://' "$$tmp.imports"; sed -n 's/^<actcore> Read configuration file: //p' "$$tmp.config"; } | \
-		awk -v target='$@' -v strict='$(aak_toml)' '{ for (i = 1; i <= NF; i++) { \
-			if (strict && $$i !~ /^[A-Za-z0-9_.\/+@~-]+$$/) { \
-				print "AAK: unsupported ACT dependency path " $$i > "/dev/stderr"; exit 1; \
-			} dep[$$i] = 1; } } \
+		awk -v target='$@' '{ for (i = 1; i <= NF; i++) { \
+			if ($$i !~ /^[A-Za-z0-9_.\/+@~-]+$$/) { \
+				print "AAK: unsupported ACT dependency path " $$i > "/dev/stderr"; exit 1; } dep[$$i] = 1; } } \
 		END { printf "%s:", target; for (p in dep) printf " %s", p; \
 		      print ""; for (p in dep) print p ":" }' >"$$tmp"; \
 	mv -f -- "$$tmp" '$@'
 
-# Resolve simulation aliases before checking which tests build design products.
-resolved_goals := $(filter-out sim sim-prs,$(or $(MAKECMDGOALS),all)) \
-	$(if $(filter sim,$(MAKECMDGOALS)),$(sim_goal)) \
-	$(if $(filter sim-prs,$(MAKECMDGOALS)),$(sim_prs_goal))
-ifneq ($(filter all test check dflow synth netlist $(prs_goals) $(mapped_chp_goals),$(resolved_goals)),)
+ifneq ($(filter check dflow synth netlist $(prs_goals) $(mapped_chp_goals),$(or $(MAKECMDGOALS),doctor)),)
 include $(deps)
 endif
 
@@ -239,7 +182,7 @@ $(map_outputs) &: $(deps)
 	@$(call stage,$(out)/dflow); export ACT_PATH=$(call quote,$(project_path)); \
 	ln -s $(call quote,$(source)) $(call quote,$(notdir $(source))); \
 	$(call run_act,$(project_config)) dflowmap $(ACT_FLAGS) $(DFLOW_FLAGS) \
-		-p $(call quote,$(TOP)) -o map $(call quote,$(if $(aak_toml),./)$(notdir $(source))); \
+		-p $(call quote,$(TOP)) -o map $(call quote,./$(notdir $(source))); \
 	test -s 'map/$(mapped_name)_chp.act'; test -s 'map/$(mapped_name)_chplib.act'; \
 	test -f 'map/$(mapped_name).conf'; test -f 'map/$(mapped_name).stat'; $(publish)
 
@@ -251,11 +194,7 @@ $(decomp_outputs) &: $(deps) $(if $(filter dataflow,$(FLOW)),$(map_outputs))
 	test -s design.act; test -s expressions.act; $(publish)
 
 synth: $(if $(filter prs,$(FLOW)),$(out)/prs-flat.act,$(design_products))
-ifneq ($(aak_toml),)
 	$(call report_products,$(prs_input) $(filter-out $(prs_input),$^))
-else
-	@printf '%s\n' '$(prs_input)'
-endif
 $(ring_outputs) &: $(deps) $(if $(filter decomp,$(SYNTH_MODE)),$(decomp_outputs),$(if $(filter dataflow,$(FLOW)),$(map_outputs)))
 	@$(call stage,$(out)/ring); export ACT_PATH="$(map_path)"$(call quote,$(project_path)); \
 	$(synth_config); \
@@ -310,12 +249,10 @@ endef
 simulate = $(call run_act,sim.conf,$(1)) actsim $(ACT_FLAGS) $(2) -Wlang_subst:on \
 	$(if $(filter $@,$(prs_goals)),-ref=$(PRS_REFINE)) "$$input" "$$top" < commands
 
-ifneq ($(aak_toml),)
 ifneq ($(strip $(chp_goals) $(prs_goals)),)
 # Go supplies goals in selection order. Keep execution serial even if Make
 # is invoked with a parallel setting. Test fields never enter the build key.
 .NOTPARALLEL:
-.PHONY: $(chp_goals) $(prs_goals)
 $(chp_goals) $(prs_goals):
 	@work=$$($(aak_runner) __stage-test '$($@_report)' '$(out)/tests/$($@_id)'); cd "$$work"; \
 	model=$(if $(filter $@,$(prs_goals)),prs,chp); binding='$($@_dut)'; \
@@ -324,41 +261,10 @@ $(chp_goals) $(prs_goals):
 	$(call simulate,command $(aak_runner) __test-sim '$($@_report)' $(aak_log_limit) '$($@_timeout)',$($@_flags)); \
 	printf '%s\n' '$($@_id): PASS'
 endif
-else ifneq ($(test_goals),)
-# The CLI supplies the Go capture helper. Internal direct Make calls use the
-# shell's file size limit (at most 64 MiB with Linux sh or bash block units).
-# Lower only the soft limit, and leave any stricter inherited limit in place.
-direct_sim_runner = file_limit=$$(ulimit -Sf) || return; \
-	if test "$$file_limit" = unlimited || test "$$file_limit" -gt 65536; then \
-		ulimit -Sf 65536 || return; \
-	fi; command timeout -k 2s -- $(call quote,$(SIM_TIMEOUT))
-sim_runner = $(if $(aak_runner),command $(aak_runner) __sim $(aak_log_limit) $(call quote,$(SIM_TIMEOUT)),$(direct_sim_runner))
-$(test_goals): test-%: tests/%.act
-	@$(call stage,$(out)/tests/$*); \
-	model=$(if $(filter $@,$(prs_goals)),prs,chp); input=$(call quote,$(abspath tests/$*.act)); top='$*'; \
-	binding=$(if $(filter $*,$(PRS_TEMPLATE_TESTS)),ptype,import); commands=; \
-	if test -f '$(CURDIR)/tests/$*.sim'; then commands='$(CURDIR)/tests/$*.sim'; fi; \
-	$(sim_setup); \
-	status=0; trap 'rm -f -- "$$work.link"' EXIT; \
-	$(call simulate,$(sim_runner),$(SIM_FLAGS)) $(if $(aak_runner),,> sim.log 2>&1) || status=$$?; \
-	$(if $(aak_runner),,\
-	if test "$$status" -ne 0 || grep -Eq 'ASSERTION failed:|Execution aborted\.|substituting .* model|add-dflow-inst' sim.log \
-		|| ! grep -Eq '^\[[[:space:]]*[0-9]+\][[:space:]]+<[^>]*>[[:space:]]+ACT_TEST_PASS[[:space:]]*$$' sim.log; then \
-		printf '%s: simulator status %s\n' '$*' "$$status" >&2; tail -c 4096 sim.log >&2; status=1; \
-	fi;) \
-	$(publish); \
-	if test "$$status" -ne 0; then \
-		printf '%s: FAIL (see %s/sim.log)\n' '$*' "$$work" >&2; exit 1; \
-	fi; printf '%s\n' '$*: PASS'
-endif
 
 ifneq ($(strip $(NETLIST_TECH)),)
 netlist: $(out)/design.sp
-ifneq ($(aak_toml),)
 	$(call report_products,$<)
-else
-	@printf '%s\n' '$<'
-endif
 # adepend does not see prs2net's -T directory. Regenerate only the final
 # netlist instead of walking an arbitrary external tree or guessing includes.
 ifneq ($(filter /%,$(NETLIST_TECH)),)

@@ -74,7 +74,8 @@ design="z"
 	}
 	legacy := t.TempDir()
 	writeTestFile(t, filepath.Join(legacy, "aak.config.mk"), "", 0600)
-	if code, msg := invoke("--project-dir", legacy, "list", "tests"); code != 2 || !strings.Contains(msg, "requires aak.toml") {
+	if code, msg := invoke("--project-dir", legacy, "list", "tests"); code != 2 ||
+		!strings.Contains(msg, "no longer supported") || !strings.Contains(msg, "Migrating from aak.config.mk") {
 		t.Fatal(code, msg)
 	}
 }

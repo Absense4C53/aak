@@ -22,34 +22,32 @@ const version = "0.1.0-dev"
 
 const usage = `Usage: aak [options] <command>
 
-  list designs|profiles|tests
-                     List aak.toml objects without running Make
-  init               Create an example project
-  doctor             Check the ACT toolchain
+  init               Create an example aak.toml project
+  doctor             Check the ACT toolchain for the selected design
   check              Parse and elaborate the design
   dflow              Map ACT Dataflow to CHP
   synth              Synthesize the design to PRS
   sim, sim-prs       Run the configured CHP or PRS test
   test [ID|--all]    Run a test, a design's tests or all TOML tests
   netlist            Generate a SPICE netlist for the configured technology
-  clean              Remove build products (use --design or --design and --profile to narrow TOML scope)
+  clean              Remove TOML build products (narrow with --design and --profile)
+  list designs|profiles|tests
+                     List aak.toml objects without running Make
   help, --help       Show this help
   version, --version Show the CLI version and Make backend SHA-256
 
   --project-dir DIR       Project directory (default current directory)
   --design NAME           Select an aak.toml design
   --profile NAME          Select an aak.toml profile
-  --json                  Print a versioned JSON list
+  --json                  Print a versioned JSON inventory for list
   --timeout DURATION      Lock wait and operation deadline (default 15m for sim and test, 0 otherwise)
   --sim-log-limit BYTES   Limit per simulation log (default 67108864)
 
-Legacy projects use aak.config.mk. A project may only use one configuration file.
+Projects are configured by aak.toml. aak.config.mk is no longer supported;
+see the README for manual migration from aak.config.mk.
 `
 
-var (
-	testName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	makePath = regexp.MustCompile(`^/[A-Za-z0-9_./+@~-]*$`)
-)
+var makePath = regexp.MustCompile(`^/[A-Za-z0-9_./+@~-]*$`)
 
 func main() {
 	if len(os.Args) > 1 {
@@ -103,10 +101,7 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 	}
 
 	command, goal, dispatchErr := dispatch(flags.Args(), *showVersion)
-	if dispatchErr != nil && !*showVersion && flags.Arg(0) == "test" {
-		// The project mode determines which test argument grammar applies.
-		command, goal = "test", "test"
-	} else if dispatchErr != nil {
+	if dispatchErr != nil {
 		fmt.Fprintf(stderr, "aak: %v (see aak --help)\n", dispatchErr)
 		return 2
 	}
@@ -142,91 +137,67 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 		}
 	}
 	project, err := projectDir(*dir, command == "init")
-	if err == nil {
-		tomlMode, modeErr := projectUsesTOML(project)
-		if modeErr != nil {
-			fmt.Fprintf(stderr, "aak: %v\n", modeErr)
-			return 2
-		}
-		if command == "list" {
-			if !tomlMode {
-				fmt.Fprintln(stderr, "aak: list requires aak.toml")
-				return 2
-			}
-			if *profile != "" {
-				fmt.Fprintln(stderr, "aak: list does not accept --profile")
-				return 2
-			}
-			return listObjects(project, goal, *design, *jsonList, stdout, stderr)
-		}
-		var build config.Configuration
-		var tests []config.SelectedTest
-		scope := buildScope{*design, *profile}
-		if tomlMode {
-			switch command {
-			case "clean":
-				err = scope.validate()
-			case "sim", "sim-prs", "test":
-				tests, err = selectTOMLTests(project, flags.Args(), *design, *profile)
-			default:
-				build, err = selectTOMLBuild(project, command, *design, *profile)
-			}
-			if err != nil {
-				fmt.Fprintf(stderr, "aak: %v\n", err)
-				return 2
-			}
-		} else if selectionSet {
-			fmt.Fprintln(stderr, "aak: --design and --profile require aak.toml")
-			return 2
-		}
-		if dispatchErr != nil && !tomlMode {
-			fmt.Fprintf(stderr, "aak: %v (see aak --help)\n", dispatchErr)
-			return 2
-		}
-		if command == "init" {
-			err = initProject(project)
-			if err == nil {
-				fmt.Fprintf(stdout, "Initialized AAK project in %s\n", project)
-				return 0
-			}
-		} else {
-			// Configuration and discovery run synchronously. Check the shared
-			// deadline before acquiring any locks or starting Make.
-			if err := ctx.Err(); err != nil {
-				fmt.Fprintf(stderr, "aak: %s failed: %v\n", goal, err)
-				return 1
-			}
-			if tomlMode {
-				switch command {
-				case "clean":
-					err = cleanTOML(ctx, project, scope, stdout, stderr)
-				case "sim", "sim-prs", "test":
-					_, err = runTOMLTests(ctx, project, tests, *logLimit, stdin, stdout, stderr)
-				default:
-					err = runTOMLMake(ctx, project, goal, build, stdin, stdout, stderr)
-				}
-				if err != nil {
-					fmt.Fprintf(stderr, "aak: %s failed: %v\n", goal, err)
-					return 1
-				}
-				return 0
-			}
-			err = runMake(ctx, project, goal, *logLimit, stdin, stdout, stderr)
-			if err == nil {
-				return 0
-			}
-		}
+	if err != nil {
+		fmt.Fprintf(stderr, "aak: %v\n", err)
+		return 1
 	}
-	if dispatchErr != nil {
-		fmt.Fprintf(stderr, "aak: %v (see aak --help)\n", dispatchErr)
+	if command == "init" {
+		if err := checkLegacyConfig(project); err != nil {
+			fmt.Fprintf(stderr, "aak: %v\n", err)
+			return 2
+		}
+		if err := initProject(project); err != nil {
+			fmt.Fprintf(stderr, "aak: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "Initialized AAK project in %s\n", project)
+		return 0
+	}
+	if err := checkTOMLConfig(project); err != nil {
+		fmt.Fprintf(stderr, "aak: %v\n", err)
 		return 2
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() > 0 {
-		return exitErr.ExitCode()
+	if command == "list" {
+		if *profile != "" {
+			fmt.Fprintln(stderr, "aak: list does not accept --profile")
+			return 2
+		}
+		return listObjects(project, goal, *design, *jsonList, stdout, stderr)
 	}
-	fmt.Fprintf(stderr, "aak: %v\n", err)
-	return 1
+	var build config.Configuration
+	var tests []config.SelectedTest
+	scope := buildScope{*design, *profile}
+	switch command {
+	case "clean":
+		err = scope.validate()
+	case "sim", "sim-prs", "test":
+		tests, err = selectTOMLTests(project, flags.Args(), *design, *profile)
+	default:
+		build, err = selectTOMLBuild(project, command, *design, *profile)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "aak: %v\n", err)
+		return 2
+	}
+	// Configuration and discovery run synchronously. Check the shared
+	// deadline before acquiring any locks or starting Make.
+	if err := ctx.Err(); err != nil {
+		fmt.Fprintf(stderr, "aak: %s failed: %v\n", goal, err)
+		return 1
+	}
+	switch command {
+	case "clean":
+		err = cleanTOML(ctx, project, scope, stdout, stderr)
+	case "sim", "sim-prs", "test":
+		_, err = runTOMLTests(ctx, project, tests, *logLimit, stdin, stdout, stderr)
+	default:
+		err = runTOMLMake(ctx, project, goal, build, stdin, stdout, stderr)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "aak: %s failed: %v\n", goal, err)
+		return 1
+	}
+	return 0
 }
 
 func dispatch(args []string, showVersion bool) (command, goal string, err error) {
@@ -250,13 +221,19 @@ func dispatch(args []string, showVersion bool) (command, goal string, err error)
 		}
 		return "", "", errors.New("list expects designs, profiles or tests")
 	case "help", "version", "init":
+		if len(args) != 1 {
+			return "", "", fmt.Errorf("invalid arguments for %s", command)
+		}
 	case "doctor", "check", "dflow", "synth", "sim", "sim-prs", "test", "netlist", "clean":
 		goal = command
 	default:
 		return "", "", fmt.Errorf("unknown command %q", command)
 	}
-	if command == "test" && len(args) == 2 && testName.MatchString(args[1]) {
-		return command, "test-" + args[1], nil
+	if command == "test" {
+		if len(args) > 2 {
+			return "", "", errors.New("invalid arguments for test")
+		}
+		return command, "test", nil
 	}
 	if len(args) != 1 {
 		return "", "", fmt.Errorf("invalid arguments for %s", command)
@@ -299,25 +276,6 @@ func projectDir(dir string, create bool) (string, error) {
 		return "", fmt.Errorf("project path %q is not a directory", resolved)
 	}
 	return resolved, nil
-}
-
-func runMake(ctx context.Context, project, goal string, logLimit int64, stdin *os.File, stdout, stderr io.Writer) error {
-	config := filepath.Join(project, "aak.config.mk")
-	info, err := os.Stat(config)
-	if err != nil {
-		return fmt.Errorf("read project configuration: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("project configuration %q must be a regular file", config)
-	}
-	backend, err := releaseBackend()
-	if err != nil {
-		return fmt.Errorf("release Make backend: %w", err)
-	}
-
-	return runBackend(ctx, project, stdin, stdout, stderr, nil, "-f", backend,
-		fmt.Sprintf("aak_runner=/proc/%d/exe", os.Getpid()),
-		fmt.Sprintf("aak_log_limit=%d", logLimit), "--", goal)
 }
 
 func runBackend(ctx context.Context, project string, stdin *os.File, stdout, stderr io.Writer, locks []*os.File, args ...string) error {

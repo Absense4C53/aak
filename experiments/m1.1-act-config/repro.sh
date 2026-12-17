@@ -12,7 +12,6 @@ work=$(mktemp -d /tmp/aak-m11-repro.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 cd -- "$work"
 ulimit -c 0
-ulimit -f 128
 unset ACT_STD_CMDLINE ACT_PATH ACT_TECH CAD_HOME
 
 probe() {
@@ -29,6 +28,7 @@ probe() {
 }
 
 if [[ $1 == tools ]]; then
+  ulimit -f 128
   cp -- "$experiment"/fixtures/* .
   printf '%s\n' cycle quit > commands
   printf 'include "%s/a.conf"\ninclude "%s/b.conf"\n' "$work" "$work" > ab.conf
@@ -78,40 +78,72 @@ if [[ $1 == tools ]]; then
 fi
 
 make_case() {
-  local label=$1 expected=$2 status=0
-  shift 2
-  timeout -k 1s 20s make --trace -f "$repo/Makefile.aak" ACT_CONFIGS=cfg/entry.conf \
-    SIM_TIMEOUT=4s "$@" > make.log 2>&1 || status=$?
-  printf '\n%s | exit %s\n' "$label" "$status"
-  awk '/update target|FATAL:|^main_test: PASS/ { print }' make.log
-  find build/aak \( -name source.d -o -name checked.act -o -name current \) \
-    -printf '%P %T@ %l\n' | LC_ALL=C sort
-  if [[ $status != "$expected" ]]; then
-    tail -12 make.log >&2
-    return 1
-  fi
+    local label=$1 expected=$2 status=0
+    shift 2
+    # Run every requested command through the TOML CLI. The expected status is
+    # checked for each command in this historical reproduction.
+    local command
+    for command in "$@"; do
+        local -a argv
+        read -r -a argv <<< "$command"
+        status=0
+        timeout -k 1s 20s "$work/aak" --timeout 20s "${argv[@]}" > aak.log 2>&1 || status=$?
+        if [[ $status != "$expected" ]]; then break; fi
+    done
+    printf '\n%s | exit %s\n' "$label" "$status"
+    awk '/loop iterations exceeded|: PASS/ { print }' aak.log
+    find build/aak-toml \( -name source.d -o -name checked.act -o -name current \) \
+        -printf '%P %T@ %l\n' | LC_ALL=C sort
+    if [[ $status != "$expected" ]]; then
+        tail -12 aak.log >&2
+        return 1
+    fi
 }
 
+write_config() {
+    local deps=$1
+    cat > aak.toml <<EOF
+schema_version = 1
+
+[defaults]
+act_configs = ["cfg/entry.conf"]
+config_deps = [$deps]
+
+[designs.main]
+profiles = ["default", "decomp"]
+default_profile = "default"
+sim_timeout = "4s"
+
+[profiles.decomp]
+synth_mode = "decomp"
+EOF
+}
+
+(cd -- "$repo" && CGO_ENABLED=0 GOTOOLCHAIN=local go build -o "$work/aak" .)
+ulimit -f 128
 mkdir -p src tests cfg
-cp -- "$repo/aak.config.mk" .
 cp -- "$repo/tests/main_test.act" tests/
 sed '/    int<4> value;/i\    pint i; i=0;\n    *[ i < 3 -> i=i+1; ]' "$repo/src/main.act" > src/main.act
 printf 'include "%s/cfg/mid.conf"\n' "$work" > cfg/entry.conf
 printf 'include "%s/cfg/leaf.conf"\n' "$work" > cfg/mid.conf
 cp -- "$experiment/fixtures/b.conf" cfg/leaf.conf
+config_deps=
+write_config "$config_deps"
 make_case initial 0 check synth sim
-find build/aak -name source.d -exec sed -n '1p' {} \;
+find build/aak-toml -name source.d -exec sed -n '1p' {} \;
 
 printf 'int act.max_loop_iterations 1\n' > cfg/leaf.conf
-make_case leaf-only 0 check synth sim
+make_case leaf-only 0 check synth
+make_case leaf-only-sim 1 sim
 touch cfg/entry.conf
-make_case entry-touched 0 synth sim
-make_case restrictive-check 2 check
-make_case restrictive-decomp 0 SYNTH_MODE=decomp synth
+make_case entry-touched 1 check
+make_case restrictive-check 1 check
+make_case restrictive-decomp 1 '--profile decomp synth'
 
 cp -- "$experiment/fixtures/b.conf" cfg/leaf.conf
-deps='CONFIG_DEPS=cfg/mid.conf cfg/leaf.conf'
-make_case explicit-initial 0 "$deps" check synth sim
+config_deps='"cfg/mid.conf", "cfg/leaf.conf"'
+write_config "$config_deps"
+make_case explicit-initial 0 check synth sim
 printf 'int act.max_loop_iterations 9\n' > cfg/leaf.conf
-make_case explicit-leaf-edit 0 "$deps" check synth sim
-make_case explicit-no-change 0 "$deps" check synth sim
+make_case explicit-leaf-edit 0 check synth sim
+make_case explicit-no-change 0 check synth sim

@@ -12,26 +12,39 @@ import (
 	"github.com/Absense4C53/aak/internal/config"
 )
 
-func projectUsesTOML(project string) (bool, error) {
+func checkLegacyConfig(project string) error {
+	legacy := filepath.Join(project, "aak.config.mk")
+	if _, err := os.Lstat(legacy); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
 	toml := filepath.Join(project, "aak.toml")
-	if _, err := os.Lstat(toml); os.IsNotExist(err) {
-		return false, nil
-	} else if err != nil {
-		return false, err
-	}
-	if _, err := os.Lstat(filepath.Join(project, "aak.config.mk")); err == nil {
-		return false, fmt.Errorf("%s: aak.toml and aak.config.mk both exist; select one configuration file", project)
+	if _, err := os.Lstat(toml); err == nil {
+		return fmt.Errorf("%s is no longer supported and conflicts with %s; remove the old file after verifying the TOML project (see README: Migrating from aak.config.mk)", legacy, toml)
 	} else if !os.IsNotExist(err) {
-		return false, err
+		return err
 	}
-	info, err := os.Stat(toml)
+	return fmt.Errorf("%s is no longer supported; migrate the project manually to aak.toml (see README: Migrating from aak.config.mk); AAK did not modify the project", legacy)
+}
+
+func checkTOMLConfig(project string) error {
+	if err := checkLegacyConfig(project); err != nil {
+		return err
+	}
+	path := filepath.Join(project, "aak.toml")
+	info, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return fmt.Errorf("%s not found; run aak init or create an aak.toml project configuration", path)
+	}
 	if err != nil {
-		return false, err
+		return err
 	}
 	if !info.Mode().IsRegular() {
-		return false, fmt.Errorf("project configuration %q must be a regular file", toml)
+		return fmt.Errorf("project configuration %q must be a regular file", path)
 	}
-	return true, nil
+	return nil
 }
 
 func selectTOMLBuild(project, goal, design, profile string) (config.Configuration, error) {

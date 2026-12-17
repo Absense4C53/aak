@@ -31,6 +31,7 @@ run_check bash tests/toml-act-regression.sh
 run_check timeout -k 5s 90s bash tests/toml-lock-clean-regression.sh
 run_check timeout -k 5s 90s bash tests/toml-test-execution-regression.sh
 run_check timeout -k 5s 120s bash tests/toml-test-act-regression.sh
+run_check timeout -k 5s 150s bash tests/init-act-regression.sh
 run_check timeout -k 5s 90s bash tests/ptype-wrapper-regression.sh
 
 exit "$failed"

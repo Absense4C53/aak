@@ -18,7 +18,7 @@ bash experiments/m1.1-act-config/repro.sh deps
 
 `tools` 调用 `actsim` 和 `synth2 -F checkchp`。配置 A 的展开上限是 1，并声明 `flava`。配置 B 的上限是 8。`loop.act` 用 3 次和 12 次展开循环检验上限，`alpha.act` 和 `beta.act` 分别引用待测的 PRS flavor，`model.act` 用两个 CHP 子进程检验模型选择表。
 
-`deps` 使用当前仓库的 Make 后端和模板。在临时项目中给示例 DUT 加一个 3 次展开循环，测试仍只进行 3 笔事务。对照 `source.d` 第一行、`checked.act` 的时间戳、`ring/current` 的链接目标和仿真通过标记。输出中的 `restrictive-check` 预期因限值 1 失败。
+`deps` 使用当前 AAK CLI 和 `aak.toml` 工程（M2.4 已移除旧 `aak.config.mk` 入口），在临时项目中给示例 DUT 加一个 3 次展开循环，测试仍只进行 3 笔事务。对照 `build/aak-toml/` 下 `source.d` 第一行、`checked.act` 的时间戳、`ring/current` 的链接目标和仿真通过标记。输出中的 `leaf-only-sim`、`entry-touched`、`restrictive-check` 和 `restrictive-decomp` 预期因限值 1 失败。以下“本机观测”保留 M1.1 时期的历史记录；`repro.sh` 的 `deps` 模式已迁移为 TOML CLI，失败状态按当前语义为准。
 
 脚本会为每次运行创建并清理独立临时目录。工具调用限 5 秒，Make 调用限 20 秒，仿真限 4 秒，文件大小受 `ulimit -f 128` 限制。
 

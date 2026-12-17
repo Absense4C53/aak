@@ -5,14 +5,26 @@ repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 work=$(mktemp -d /tmp/aak-prs-incremental-test.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 cd -- "$work"
+(cd -- "$repo" && CGO_ENABLED=0 GOTOOLCHAIN=local go build -o "$work/aak" .)
 ulimit -c 0
 ulimit -f 1024
 unset ACT_STD_CMDLINE ACT_PATH ACT_TECH CAD_HOME MAKEFLAGS MAKEOVERRIDES MAKEFILES
 
 mkdir src tests
-cp -- "$repo/aak.config.mk" .
 printf 'import "src/bridge.act";\n' > src/main.act
 printf 'import "src/leaf.act";\n' > src/bridge.act
+cat > aak.toml <<'EOF'
+schema_version = 1
+[designs.main]
+source = "src/main.act"
+top = "main"
+flow = "chp"
+prs_test = "main_prs_test"
+sim_timeout = "4s"
+[tests.main_prs_test]
+source = "tests/main_prs_test.act"
+dut = "ptype"
+EOF
 
 write_design() {
     local mask=$1
@@ -36,21 +48,29 @@ defproc main_prs_test()
 }
 EOF
 
-run_make() {
-    if ! timeout -k 1s 20s make -f "$repo/Makefile.aak" SIM_TIMEOUT=4s \
-        FLOW=chp SIM_TEST=main_prs_test "$1" > make.log 2>&1; then
-        tail -c 4096 make.log >&2
+run_goal() {
+    local selector=$1
+    local -a args
+    case $selector in
+        'test main_prs_test') args=(test main_prs_test) ;;
+        'test --all') args=(test --all) ;;
+        'sim-prs') args=(sim-prs) ;;
+        *) printf 'unknown selector %s\n' "$selector" >&2; return 1 ;;
+    esac
+    if ! timeout -k 1s 20s "$work/aak" --timeout 20s "${args[@]}" > aak.log 2>&1; then
+        tail -c 4096 aak.log >&2
         return 1
     fi
-    grep -Fq 'main_prs_test: PASS' make.log
+    grep -Fq 'main_prs_test: PASS' aak.log
 }
 
 check_result() {
     local expected=$((5 ^ mask))
-    local log="$out/tests/main_prs_test/current/sim.log"
+    local log
+    log=$(ls -t "$out"/tests/main_prs_test/run.*/sim.log | head -n 1)
     if ! grep -Eq "AAK_PRS_RESULT=$expected[[:space:]]*$" "$log"; then
         printf '%s: expected DUT result %s, with ring/current at %s\n' \
-            "$goal" "$expected" "$(readlink -- "$out/ring/current")" >&2
+            "$selector" "$expected" "$(readlink -- "$out/ring/current")" >&2
         grep -F 'AAK_PRS_RESULT=' "$log" >&2
         return 1
     fi
@@ -63,9 +83,9 @@ snapshot() {
 
 mask=3
 write_design "$mask"
-for goal in sim sim-prs test-main_prs_test; do
-    run_make "$goal"
-    out=$(dirname -- build/aak/*/source.d)
+for selector in 'test main_prs_test' 'test --all' 'sim-prs'; do
+    run_goal "$selector"
+    out=$(dirname -- build/aak-toml/main/default/*/source.d)
     grep -Fq 'src/leaf.act' "$out/source.d"
     check_result
     snapshot > before
@@ -74,14 +94,14 @@ for goal in sim sim-prs test-main_prs_test; do
     sleep 1
     mask=$((mask + 2))
     write_design "$mask"
-    run_make "$goal"
+    run_goal "$selector"
     check_result
     snapshot > after
     paste before after | awk -F '\t' '$1 == $2 { exit 1 }'
 
-    run_make "$goal"
+    run_goal "$selector"
     check_result
     snapshot > reused
     cmp after reused
-    printf '%s rebuilt source.d, ring and prs-flat.act after a transitive import edit, then reused them\n' "$goal"
+    printf '%s rebuilt source.d, ring and prs-flat.act after a transitive import edit, then reused them\n' "$selector"
 done

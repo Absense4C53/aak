@@ -312,10 +312,20 @@ test "$(stat -c '%i %y' "${original[0]}")" = "$original_stat"
 echo 'Changing an effective TOML tool argument created a new fingerprint and restoring it reused the original product'
 
 mv "$p/aak.toml" "$p/aak.toml.saved"
-cp -- "$repo/aak.config.mk" "$p/aak.config.mk"
-start legacy-clean "$p" clean
-finish legacy-clean 0
-test ! -e "$legacy"
+printf '# old project configuration\n' > "$p/aak.config.mk"
+checksum=$(sha256sum "$p/aak.config.mk")
+start legacy-project "$p" check
+finish legacy-project 2 'no longer supported'
+grep -Fq 'Migrating from aak.config.mk' "$work/legacy-project.log"
+test "$(sha256sum "$p/aak.config.mk")" = "$checksum"
+test -f "$p/aak.toml.saved"
+test ! -e "$p/aak.toml"
+test -f "$legacy/keep"
 test -n "$(find "$tree" -name checked.act -print -quit)"
 test -f "$p/build/unrelated/keep"
-echo 'All clean scopes kept legacy products, source files, other projects and nested symlink targets outside the selected tree'
+mv "$p/aak.toml.saved" "$p/aak.toml"
+start conflicting-config "$p" check
+finish conflicting-config 2 'conflicts with'
+test -f "$p/aak.config.mk"
+test "$(sha256sum "$p/aak.config.mk")" = "$checksum"
+echo 'Old aak.config.mk projects were rejected with migration guidance and no files were changed'

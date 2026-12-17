@@ -68,15 +68,5 @@ for name in generic collision; do
     check_log "${logs[0]}"
 done
 
-mv aak.toml saved.toml
-cp "$repo/aak.config.mk" .
-printf '\nPRS_TEMPLATE_TESTS = generic_prs_test collision_prs_test\n' >> aak.config.mk
-for name in generic collision; do
-    cp tests/observe.sim "tests/${name}_prs_test.sim"
-    run "legacy-$name" test "${name}_prs_test"
-    logs=(build/aak/*/tests/"${name}_prs_test"/current/sim.log)
-    check_log "${logs[0]}"
-done
-
 if (( failed )); then exit 1; fi
-echo 'Real ACT verified ptype DUT visibility and name collision handling in TOML and legacy mode, with the bench hierarchy and expected DUT output.'
+echo 'Real ACT verified ptype DUT visibility and name collision handling, with the bench hierarchy and expected DUT output.'

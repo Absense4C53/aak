@@ -16,12 +16,12 @@ func TestDispatch(t *testing.T) {
 			t.Errorf("dispatch(%q) = %q, %q, %v", command, got, goal, err)
 		}
 	}
-	if command, goal, err := dispatch([]string{"test", "main_prs_test"}, false); command != "test" || goal != "test-main_prs_test" || err != nil {
+	if command, goal, err := dispatch([]string{"test", "suite/main_prs_test"}, false); command != "test" || goal != "test" || err != nil {
 		t.Fatalf("selected test = %q, %q, %v", command, goal, err)
 	}
 	for _, args := range [][]string{
-		{"other"}, {"check", "FLOW=prs"}, {"test", "-n"}, {"test", "x=y"},
-		{"test", "../main_test"}, {"test", "main_test", "extra"},
+		{"other"}, {"check", "FLOW=prs"}, {"test", "main_test", "extra"},
+		{"init", "extra"}, {"list"},
 	} {
 		if _, _, err := dispatch(args, false); err == nil {
 			t.Errorf("dispatch(%q) accepted invalid arguments", args)
@@ -92,7 +92,7 @@ func TestProjectDir(t *testing.T) {
 
 func TestInitRejectsExistingFiles(t *testing.T) {
 	project := t.TempDir()
-	config := filepath.Join(project, "aak.config.mk")
+	config := filepath.Join(project, "aak.toml")
 	writeTestFile(t, config, "# existing\n", 0644)
 	status, out := invoke("--project-dir", project, "init")
 	if status == 0 || !strings.Contains(out, "template file already exists") {
@@ -190,7 +190,7 @@ func TestMakeIntegration(t *testing.T) {
 	writeTestFile(t, filepath.Join(bin, "adepend"), "#!/bin/sh\nprintf 'source: %s\\n' \"$PWD/src/main.act\"\n", 0755)
 	writeTestFile(t, filepath.Join(bin, "actflat"), `#!/bin/sh
 set -eu
-test -f aak.config.mk
+test -f aak.toml
 if [ "${AAK_TEST_FAIL:-0}" = 1 ]; then
 	echo 'actflat rejected the input' >&2
 	exit 7
@@ -198,10 +198,16 @@ fi
 echo checked
 `, 0755)
 
+	if _, err := os.Stat(filepath.Join(project, "aak.toml")); err != nil {
+		t.Fatalf("init did not create aak.toml: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(project, "aak.config.mk")); !os.IsNotExist(err) {
+		t.Fatalf("init created aak.config.mk: %v", err)
+	}
 	if status, out := call("check"); status != 0 {
 		t.Fatalf("check: exit %d, output %s", status, out)
 	}
-	products, err := filepath.Glob(filepath.Join(project, "build/aak/*/checked.act"))
+	products, err := filepath.Glob(filepath.Join(project, "build/aak-toml/main/default/*/checked.act"))
 	if err != nil || len(products) != 1 {
 		t.Fatalf("check outputs = %v, %v", products, err)
 	}
@@ -213,14 +219,13 @@ echo checked
 	if status, out := call("check"); status != 0 {
 		t.Fatalf("incremental check: exit %d, output %s", status, out)
 	}
-	writeTestFile(t, filepath.Join(project, "test-absent_test"), "", 0644)
-	if status, out := call("test", "absent_test"); status != 2 || !strings.Contains(out, "Unknown test target") {
+	if status, out := call("test", "absent_test"); status != 2 || !strings.Contains(out, "unknown test") {
 		t.Fatalf("unknown test: exit %d, output %s", status, out)
 	}
 	if status, out := call("clean"); status != 0 {
 		t.Fatalf("clean: exit %d, output %s", status, out)
 	}
-	if status, out := call("check"); status != 2 || !strings.Contains(out, "actflat rejected the input") {
+	if status, out := call("check"); status != 1 || !strings.Contains(out, "actflat rejected the input") {
 		t.Fatalf("failing check: exit %d, output %s", status, out)
 	}
 }
@@ -231,7 +236,7 @@ func TestCleanBuildPath(t *testing.T) {
 	}
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	otherBuild := t.TempDir()
-	foreignAAK := filepath.Join(otherBuild, "aak")
+	foreignAAK := filepath.Join(otherBuild, "aak-toml")
 	if err := os.Mkdir(foreignAAK, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -241,9 +246,9 @@ func TestCleanBuildPath(t *testing.T) {
 	for _, kind := range []string{"parent-link", "final-link", "final-file", "directory"} {
 		t.Run(kind, func(t *testing.T) {
 			project := t.TempDir()
-			writeTestFile(t, filepath.Join(project, "aak.config.mk"), "FLOW := chp\nSYNTH_MODE := ring\n", 0644)
+			writeTestFile(t, filepath.Join(project, "aak.toml"), "schema_version = 1\n", 0644)
 			build := filepath.Join(project, "build")
-			aak := filepath.Join(build, "aak")
+			aak := filepath.Join(build, "aak-toml")
 			if kind == "parent-link" {
 				if err := os.Symlink(otherBuild, build); err != nil {
 					t.Fatal(err)
@@ -274,17 +279,19 @@ func TestCleanBuildPath(t *testing.T) {
 					t.Fatalf("clean: exit %d, output %s", status, out)
 				}
 				if _, err := os.Lstat(aak); !os.IsNotExist(err) {
-					t.Fatalf("build/aak survived clean: %v", err)
+					t.Fatalf("build/aak-toml survived clean: %v", err)
 				}
 				if _, err := os.Stat(filepath.Join(build, "unrelated")); err != nil {
 					t.Fatal(err)
 				}
 			} else {
-				if status != 2 || !strings.Contains(out, "Build paths must be real directories") {
+				if status != 1 || !strings.Contains(out, "must be a real directory") {
 					t.Fatalf("unsafe clean: exit %d, output %s", status, out)
 				}
-				if _, err := os.Lstat(aak); err != nil {
-					t.Fatalf("unsafe build path was removed: %v", err)
+				if kind != "parent-link" {
+					if _, err := os.Lstat(aak); err != nil {
+						t.Fatalf("unsafe build path was removed: %v", err)
+					}
 				}
 			}
 			if _, err := os.Stat(marker); err != nil {

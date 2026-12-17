@@ -1,0 +1,18 @@
+# AAK project configuration. See the AAK README for the field reference.
+schema_version = 1
+
+[designs.main]
+source = "src/main.act"
+top = "main"
+flow = "chp"
+sim_test = "main_test"
+prs_test = "main_prs_test"
+
+[tests.main_test]
+design = "main"
+source = "tests/main_test.act"
+
+[tests.main_prs_test]
+design = "main"
+source = "tests/main_prs_test.act"
+dut = "ptype"

@@ -109,10 +109,10 @@ act_flags = ` + string(encoded) + "\n"
 		wantStatus(2, "no matching tests", command...)
 	}
 	wantStatus(2, "unknown test", "test", "nested/test")
-	wantStatus(2, "not implemented for aak.toml", "init")
+	wantStatus(1, "template file already exists", "init")
 	legacy := filepath.Join(project, "aak.config.mk")
 	writeTestFile(t, legacy, "$(error unexpected legacy config)\n", 0600)
-	wantStatus(2, "both exist", "doctor")
+	wantStatus(2, "no longer supported", "doctor")
 	if err := os.Remove(legacy); err != nil {
 		t.Fatal(err)
 	}

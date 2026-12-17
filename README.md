@@ -82,11 +82,14 @@ when no builds or tests are active.
 `SIM_TIMEOUT` in `aak.config.mk` defaults to `30s` and covers each simulator
 invocation. It uses GNU `timeout` duration syntax and sends KILL two seconds
 after TERM if the simulator is still running. A value of `0` disables that
-timer. The separate `--timeout DURATION` option covers the Make invocation,
-including dependency work and synthesis. It defaults to `15m` for
+timer. The separate `--timeout DURATION` option starts before project and
+configuration loading and covers the Make invocation, including dependency
+work and synthesis. It defaults to `15m` for
 `sim`, `sim-prs` and `test`. Other Make targets default to no deadline.
 Pass the option before the command, using a Go duration such as `45s` or
 `5m30s`. Set it to `0` to disable the overall deadline.
+Configuration loading and test discovery use synchronous filesystem calls.
+AAK checks the deadline after selection before acquiring locks or starting Make.
 
 The CLI uses a Linux process group for each Make invocation. The simulation
 timer runs in foreground mode within that group. On cancellation or a command
@@ -215,7 +218,10 @@ with the same design and source takes precedence over discovery.
 A registered test can specify `sim = "tests/run.sim"` for native simulator
 commands. PRS tests use `dut = "import"` by default to load the selected DUT
 through `aak_dut.act`. Use `dut = "ptype"` when the test takes the DUT as a
-process type parameter.
+process type parameter. The generated wrapper imports the selected DUT so the
+test can import its interface independently. Both TOML and legacy wrappers use
+a fresh internal process name per run and expose the test under `bench` for
+native simulator commands.
 
 ~~~toml
 [tests."vectors/read"]

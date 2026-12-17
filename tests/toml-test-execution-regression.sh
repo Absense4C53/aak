@@ -112,6 +112,11 @@ failed_log() {
     sed -n 's/^aak: test failed: .* (log: \(.*\))$/\1/p' case.err
 }
 
+expect 1 'context deadline exceeded' --timeout 1ns test --all
+test ! -e .aak-locks
+test ! -e build
+test ! -e trace
+
 expect 0 '' --timeout 10s test --all
 check_trace 'start first' 'end first' 'start second' 'end second' 'start fixed' 'end fixed' 'start last' 'end last'
 printf 'nested/first: PASS\nnested/second: PASS\nfixed: PASS\nlast: PASS\n' | cmp - case.out

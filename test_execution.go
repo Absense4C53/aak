@@ -66,36 +66,39 @@ func runTOMLTests(ctx context.Context, project string, tests []config.SelectedTe
 	for i, test := range tests {
 		results[i] = testResult{ID: test.ID, Design: test.Configuration.DesignName, Profile: test.Configuration.ProfileName, Status: testPending}
 	}
-	if err := runTestGroups(ctx, project, tests, results, logLimit, stdin, stdout, stderr); err != nil {
-		// A failure before Make starts (including waiting for a lock) belongs
-		// to the first pending test. Later tests remain pending.
-		for i := range results {
-			r := &results[i]
-			if r.Status != testPassed {
-				if r.Failure == nil {
-					r.Status, r.Failure = testSetupFailed, err
-				}
-				message := fmt.Errorf("test %s (design %s, profile %s): %w", r.ID, r.Design, r.Profile, r.Failure)
-				if r.LogPath != "" {
-					message = fmt.Errorf("%w (log: %s)", message, r.LogPath)
-				}
-				return results, message
-			}
+	err := runTestGroups(ctx, project, tests, results, logLimit, stdin, stdout, stderr)
+	return results, err
+}
+
+// Only attribute a failure to an unfinished test in the affected group.
+// After all its tests pass, a Make supervision error belongs to the command.
+func reportTestFailure(results []testResult, err error) error {
+	for i := range results {
+		r := &results[i]
+		if r.Status == testPassed {
+			continue
 		}
-		return results, err
+		if r.Failure == nil {
+			r.Status, r.Failure = testSetupFailed, err
+		}
+		message := fmt.Errorf("test %s (design %s, profile %s): %w", r.ID, r.Design, r.Profile, r.Failure)
+		if r.LogPath != "" {
+			message = fmt.Errorf("%w (log: %s)", message, r.LogPath)
+		}
+		return message
 	}
-	return results, nil
+	return err
 }
 
 func runTestGroups(ctx context.Context, project string, tests []config.SelectedTest, results []testResult, logLimit int64, stdin *os.File, stdout, stderr io.Writer) error {
 	root, err := openProjectRoot(project)
 	if err != nil {
-		return err
+		return reportTestFailure(results, err)
 	}
 	defer root.Close()
 	projectLock, err := lockProject(ctx, root, syscall.LOCK_SH)
 	if err != nil {
-		return err
+		return reportTestFailure(results, err)
 	}
 	defer projectLock.Close()
 
@@ -106,8 +109,9 @@ func runTestGroups(ctx context.Context, project string, tests []config.SelectedT
 			end++
 		}
 		scope := buildScope{first.Design, first.Profile}
-		if err := runTestGroup(ctx, root, projectLock, scope, tests[start:end], results[start:end], logLimit, stdin, stdout, stderr); err != nil {
-			return err
+		group := results[start:end]
+		if err := runTestGroup(ctx, root, projectLock, scope, tests[start:end], group, logLimit, stdin, stdout, stderr); err != nil {
+			return reportTestFailure(group, err)
 		}
 		start = end
 	}

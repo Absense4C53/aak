@@ -127,6 +127,20 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "aak: init does not select a design or profile")
 		return 2
 	}
+	ctx := context.Background()
+	if command != "init" && command != "list" {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if !timeoutSet && (command == "sim" || command == "sim-prs" || command == "test") {
+			*deadline = 15 * time.Minute
+		}
+		if *deadline > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, *deadline)
+			defer cancel()
+		}
+	}
 	project, err := projectDir(*dir, command == "init")
 	if err == nil {
 		tomlMode, modeErr := projectUsesTOML(project)
@@ -176,15 +190,11 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 				return 0
 			}
 		} else {
-			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
-			if !timeoutSet && (command == "sim" || command == "sim-prs" || command == "test") {
-				*deadline = 15 * time.Minute
-			}
-			if *deadline > 0 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, *deadline)
-				defer cancel()
+			// Configuration and discovery run synchronously. Check the shared
+			// deadline before acquiring any locks or starting Make.
+			if err := ctx.Err(); err != nil {
+				fmt.Fprintf(stderr, "aak: %s failed: %v\n", goal, err)
+				return 1
 			}
 			if tomlMode {
 				switch command {

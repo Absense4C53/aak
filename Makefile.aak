@@ -281,6 +281,8 @@ endif
 
 # Common simulation setup. The caller sets the absolute input and optional
 # command file, the test top, model and DUT binding, and enters its run directory.
+# Keep the ptype bench hierarchy for existing .sim scripts. A fresh wrapper
+# name avoids reserving a global ACT name in any imported module.
 define sim_setup
 export ACT_PATH="$$work:$(map_path)"$(call quote,$(project_path)); \
 	{ $(act_config_includes); printf 'string level.default "%s"\n' "$$model"; } > sim.conf; \
@@ -293,8 +295,10 @@ export ACT_PATH="$$work:$(map_path)"$(call quote,$(project_path)); \
 			case "$$top" in *'<'*) template_args=$${top#*<}; template_args=$${template_args%>}; esac; \
 			dut_top=$(call quote,$(PRS_TOP)); dut_type=$(call quote,$(PRS_TOP)$(if $(findstring <,$(PRS_TOP)),,<>)); \
 			harness="$$template<@$$dut_top$${template_args:+,$$template_args}>"; \
-			printf 'import "%s";\ndefproc aak_test() { %s bench; }\n' "$$input" "$$harness" > top.act; \
-			input=top.act; top=aak_test; \
+			IFS=- read -r u1 u2 u3 u4 u5 < /proc/sys/kernel/random/uuid; \
+			top="aak_wrapper_$$u1$$u2$$u3$$u4$$u5"; \
+			printf 'import "%s";\nimport "aak_dut.act";\ndefproc %s() { %s bench; }\n' "$$input" "$$top" "$$harness" > top.act; \
+			input=top.act; \
 			harness="$$template<@$$dut_type$${template_args:+,$$template_args}>"; \
 		fi; \
 		printf 'string_tablex level.types.chp "%s"\n' "$$harness" >> sim.conf; \

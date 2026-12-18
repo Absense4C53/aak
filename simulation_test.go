@@ -102,18 +102,18 @@ esac
 			project := newProject(t, "project-"+tc.name, "0.2s")
 			ready := filepath.Join(root, "ready-"+tc.name)
 			out, err := makeCommand(t, project, tc.name, tc.limit, ready).CombinedOutput()
+			logs, globErr := filepath.Glob(filepath.Join(project, "build/aak-toml/main/default/*/tests/main_test/run.*/sim.log"))
+			if globErr != nil || len(logs) != 1 {
+				t.Fatalf("log paths: %v, %v", logs, globErr)
+			}
 			if tc.diagnostic == "" {
-				if err != nil || string(out) != "main_test: PASS\n" {
+				if err != nil || string(out) != "main_test: PASS (log: "+logs[0]+")\n" {
 					t.Fatalf("expected summary: %v, %q", err, out)
 				}
 			} else if err == nil || !bytes.Contains(out, []byte(tc.diagnostic)) ||
 				!bytes.Contains(out, []byte("/sim.log")) || len(out) > diagnosticBytes+1024 ||
-				bytes.Contains(out, []byte("main_test: PASS")) {
+				bytes.Contains(out, []byte("main_test: PASS")) || bytes.Count(out, []byte("aak: test ")) != 1 {
 				t.Fatalf("expected bounded failure for %s: %v, %q", tc.name, err, out)
-			}
-			logs, err := filepath.Glob(filepath.Join(project, "build/aak-toml/main/default/*/tests/main_test/run.*/sim.log"))
-			if err != nil || len(logs) != 1 {
-				t.Fatalf("log paths: %v, %v", logs, err)
 			}
 			info, err := os.Stat(logs[0])
 			if err != nil || info.Size() != tc.size {
@@ -148,7 +148,11 @@ sim_timeout = "0.2s"
 			t.Fatal(err)
 		}
 		badOut, badErr := bad.CombinedOutput()
-		if err := good.Wait(); err != nil || goodOut.String() != "main_test: PASS\n" {
+		goodLogs, globErr := filepath.Glob(filepath.Join(project, "build/aak-toml/main/fast/*/tests/main_test/run.*/sim.log"))
+		if globErr != nil || len(goodLogs) != 1 {
+			t.Fatalf("parallel pass logs: %v, %v", goodLogs, globErr)
+		}
+		if err := good.Wait(); err != nil || goodOut.String() != "main_test: PASS (log: "+goodLogs[0]+")\n" {
 			t.Fatalf("parallel pass: %v, %s", err, &goodOut)
 		}
 		if badErr == nil || !bytes.Contains(badOut, []byte("log size limit exceeded (64 bytes)")) {

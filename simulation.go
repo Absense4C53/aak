@@ -27,13 +27,25 @@ var (
 // preserves SIM_TIMEOUT syntax and the per-simulation TERM-to-KILL interval.
 // --foreground keeps its processes in the group owned by the outer CLI.
 func runSimulation(args []string, report string) int {
-	err := captureSimulation(args)
 	if report != "" {
-		marker, message := ".pass", ""
-		if err != nil {
-			marker, message = ".failure", err.Error()
+		if startErr := recordPhaseStart(report, phaseSimulation); startErr != nil {
+			fmt.Fprintf(os.Stderr, "aak: record simulation start: %v\n", startErr)
+			return 1
 		}
-		if writeErr := os.WriteFile(report+marker, []byte(message), 0600); writeErr != nil {
+	}
+	code, err := captureSimulation(args, report == "")
+	if report != "" {
+		outcome := phaseOutcome{Status: testPassed}
+		if err != nil {
+			outcome = phaseOutcome{
+				Status: testFailed,
+				Error:  &resultError{Code: code, Message: err.Error()},
+			}
+			if code == codeCancelled {
+				outcome.Status = testCancelled
+			}
+		}
+		if writeErr := recordPhaseResult(report, phaseSimulation, outcome); writeErr != nil {
 			fmt.Fprintf(os.Stderr, "aak: record simulation result: %v\n", writeErr)
 			return 1
 		}
@@ -44,23 +56,23 @@ func runSimulation(args []string, report string) int {
 	return 0
 }
 
-func captureSimulation(args []string) error {
+func captureSimulation(args []string, diagnose bool) (string, error) {
 	if len(args) < 3 {
-		return simulationError(errors.New("invalid internal simulation arguments"))
+		return codeSimulationFailed, simulationDiagnostic(diagnose, errors.New("invalid internal simulation arguments"))
 	}
 	limit, err := strconv.ParseInt(args[0], 10, 64)
 	if err != nil || limit <= 0 {
-		return simulationError(errors.New("invalid internal simulation log limit"))
+		return codeSimulationFailed, simulationDiagnostic(diagnose, errors.New("invalid internal simulation log limit"))
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	path, err := filepath.Abs("sim.log")
 	if err != nil {
-		return simulationError(fmt.Errorf("locate simulation log: %w", err))
+		return codeSimulationFailed, simulationDiagnostic(diagnose, fmt.Errorf("locate simulation log: %w", err))
 	}
 	log, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0644)
 	if err != nil {
-		return simulationError(fmt.Errorf("create simulation log %s: %w", path, err))
+		return codeSimulationFailed, simulationDiagnostic(diagnose, fmt.Errorf("create simulation log %s: %w", path, err))
 	}
 	defer log.Close()
 	timerArgs := append([]string{"--foreground", "-k", "2s", "--", args[1]}, args[2:]...)
@@ -70,34 +82,36 @@ func captureSimulation(args []string) error {
 	if err == nil {
 		err = simulationVerdict(ctx, log)
 	}
-	if ctx.Err() != nil {
-		err = ctx.Err()
-	}
 	if err == nil {
 		err = log.Close()
 		if err == nil {
-			return nil
+			return "", nil
 		}
 	}
+	code := codeSimulationFailed
 	var exitErr *exec.ExitError
 	switch {
 	case errors.Is(err, errLogLimit):
+		code = codeLogLimitExceeded
 		err = fmt.Errorf("%w (%d bytes)", err, limit)
 	case errors.As(err, &exitErr) && exitErr.ExitCode() == 124:
+		code = codeSimulationTimeout
 		err = fmt.Errorf("simulation timed out (SIM_TIMEOUT=%s, %v)", args[1], err)
 	case errors.As(err, &exitErr) && exitErr.ExitCode() == 137:
 		err = fmt.Errorf("simulator killed (SIGKILL, possibly after SIM_TIMEOUT=%s)", args[1])
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		code = codeCancelled
 	}
-	fmt.Fprintf(os.Stderr, "aak: %v (log: %s)\n", err, path)
-	if _, seekErr := log.Seek(-diagnosticBytes, io.SeekEnd); seekErr != nil {
-		_, seekErr = log.Seek(0, io.SeekStart)
-		if seekErr != nil {
-			return err
-		}
+	if diagnose {
+		fmt.Fprintf(os.Stderr, "aak: %v (log: %s)\n", err, path)
+		_ = writeDiagnosticTail(os.Stderr, path, diagnosticBytes)
 	}
-	tail, _ := io.ReadAll(io.LimitReader(log, diagnosticBytes))
-	if len(tail) > 0 {
-		fmt.Fprintf(os.Stderr, "%s\n", tail)
+	return code, err
+}
+
+func simulationDiagnostic(diagnose bool, err error) error {
+	if diagnose {
+		return simulationError(err)
 	}
 	return err
 }

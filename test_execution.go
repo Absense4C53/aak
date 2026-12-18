@@ -15,23 +15,7 @@ import (
 	"github.com/Absense4C53/aak/internal/config"
 )
 
-type testStatus string
-
-const (
-	testPending     testStatus = "pending"
-	testPassed      testStatus = "passed"
-	testSetupFailed testStatus = "setup-failed"
-	testSimFailed   testStatus = "simulation-failed"
-)
-
-type testResult struct {
-	ID, Design, Profile string
-	RunDir, LogPath     string
-	Status              testStatus
-	Failure             error
-}
-
-func selectTOMLTests(project string, args []string, design, profile string) ([]config.SelectedTest, error) {
+func selectTOMLTests(project string, args []string, design, profile string) ([]config.SelectedTest, string, error) {
 	q := config.TestSelection{Design: design, Profile: profile}
 	switch args[0] {
 	case "sim":
@@ -40,7 +24,7 @@ func selectTOMLTests(project string, args []string, design, profile string) ([]c
 		q.Model = "prs"
 	case "test":
 		if len(args) > 2 || (len(args) == 2 && args[1] == "") {
-			return nil, errors.New("test expects one ID or --all")
+			return nil, codeInvalidSelection, errors.New("test expects one ID or --all")
 		}
 		if len(args) == 2 {
 			if args[1] == "--all" {
@@ -52,53 +36,41 @@ func selectTOMLTests(project string, args []string, design, profile string) ([]c
 	}
 	p, err := config.Load(project)
 	if err != nil {
-		return nil, err
+		return nil, codeInvalidConfiguration, err
 	}
 	tests, err := p.SelectTests(q)
 	if err != nil {
-		return nil, err
+		return nil, codeInvalidSelection, err
 	}
-	return tests, validateACTEnvironment()
+	if err := validateACTEnvironment(); err != nil {
+		return nil, codeInvalidConfiguration, err
+	}
+	return tests, "", nil
 }
 
-func runTOMLTests(ctx context.Context, project string, tests []config.SelectedTest, logLimit int64, stdin *os.File, stdout, stderr io.Writer) ([]testResult, error) {
+func initialTestResults(tests []config.SelectedTest) []testResult {
 	results := make([]testResult, len(tests))
 	for i, test := range tests {
-		results[i] = testResult{ID: test.ID, Design: test.Configuration.DesignName, Profile: test.Configuration.ProfileName, Status: testPending}
+		results[i] = testResult{ID: test.ID, Design: test.Configuration.DesignName, Profile: test.Configuration.ProfileName, Status: testNotRun}
 	}
-	err := runTestGroups(ctx, project, tests, results, logLimit, stdin, stdout, stderr)
-	return results, err
+	return results
 }
 
-// Only attribute a failure to an unfinished test in the affected group.
-// After all its tests pass, a Make supervision error belongs to the command.
-func reportTestFailure(results []testResult, err error) error {
-	for i := range results {
-		r := &results[i]
-		if r.Status == testPassed {
-			continue
-		}
-		if r.Failure == nil {
-			r.Status, r.Failure = testSetupFailed, err
-		}
-		message := fmt.Errorf("test %s (design %s, profile %s): %w", r.ID, r.Design, r.Profile, r.Failure)
-		if r.LogPath != "" {
-			message = fmt.Errorf("%w (log: %s)", message, r.LogPath)
-		}
-		return message
-	}
-	return err
+func runTOMLTests(ctx context.Context, project string, tests []config.SelectedTest, logLimit int64, stdin *os.File, stdout, stderr io.Writer) *commandResult {
+	results := initialTestResults(tests)
+	err := runTestGroups(ctx, project, tests, results, logLimit, stdin, stdout, stderr)
+	return finishCommandResult(ctx, results, err)
 }
 
 func runTestGroups(ctx context.Context, project string, tests []config.SelectedTest, results []testResult, logLimit int64, stdin *os.File, stdout, stderr io.Writer) error {
 	root, err := openProjectRoot(project)
 	if err != nil {
-		return reportTestFailure(results, err)
+		return err
 	}
 	defer root.Close()
 	projectLock, err := lockProject(ctx, root, syscall.LOCK_SH)
 	if err != nil {
-		return reportTestFailure(results, err)
+		return err
 	}
 	defer projectLock.Close()
 
@@ -111,7 +83,7 @@ func runTestGroups(ctx context.Context, project string, tests []config.SelectedT
 		scope := buildScope{first.Design, first.Profile}
 		group := results[start:end]
 		if err := runTestGroup(ctx, root, projectLock, scope, tests[start:end], group, logLimit, stdin, stdout, stderr); err != nil {
-			return reportTestFailure(group, err)
+			return err
 		}
 		start = end
 	}
@@ -166,30 +138,11 @@ func runTestGroup(ctx context.Context, root, projectLock *os.File, scope buildSc
 	for i, goal := range goals {
 		r := &results[i]
 		report := filepath.Join(temp, goal)
-		dir, _ := os.ReadFile(report + ".run")
-		r.RunDir = string(dir)
-		if r.RunDir != "" {
-			log := filepath.Join(r.RunDir, "sim.log")
-			if info, statErr := os.Lstat(log); statErr == nil && info.Mode().IsRegular() {
-				r.LogPath = log
-			}
+		observeErr := observeTestResult(report, r)
+		readTestRunPaths(report, r)
+		if observeErr != nil && err == nil {
+			err = observeErr
 		}
-		if _, statErr := os.Stat(report + ".pass"); statErr == nil {
-			r.Status = testPassed
-			continue
-		}
-		if err == nil {
-			err = errors.New("Make did not record a simulation result")
-		}
-		r.Failure = err
-		if reason, readErr := os.ReadFile(report + ".failure"); readErr == nil && ctx.Err() == nil {
-			r.Failure = errors.New(string(reason))
-		}
-		r.Status = testSetupFailed
-		if r.LogPath != "" {
-			r.Status = testSimFailed
-		}
-		break
 	}
 	return err
 }
@@ -206,14 +159,28 @@ func stageTest(args []string) int {
 		simulationError(errors.New("invalid internal test staging arguments"))
 		return 1
 	}
+	report := args[0]
+	if err := recordPhaseStart(report, phaseInput); err != nil {
+		simulationError(fmt.Errorf("record test input start: %w", err))
+		return 1
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	dir, err := prepareTestRun(ctx, args[0], args[1])
+	dir, err := prepareTestRun(ctx, report, args[1])
 	if err != nil {
-		if writeErr := os.WriteFile(args[0]+".failure", []byte(err.Error()), 0600); writeErr != nil {
-			simulationError(writeErr)
+		outcome := phaseOutcome{Status: testFailed, Error: &resultError{Code: codeInputFailed, Message: err.Error()}}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			outcome.Status, outcome.Error.Code = testCancelled, codeCancelled
 		}
-		simulationError(err)
+		if writeErr := recordPhaseResult(report, phaseInput, outcome); writeErr != nil {
+			simulationError(writeErr)
+			simulationError(err)
+			return 1
+		}
+		return 1
+	}
+	if err := recordPhaseResult(report, phaseInput, phaseOutcome{Status: testPassed}); err != nil {
+		simulationError(fmt.Errorf("record test input result: %w", err))
 		return 1
 	}
 	fmt.Println(dir)

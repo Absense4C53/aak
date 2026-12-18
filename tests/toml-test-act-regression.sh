@@ -162,11 +162,11 @@ check_log "$run/sim.log" 'DUT_VECTOR_RESULT=6'
 snapshot | cmp before -
 
 aak --profile default test
-printf 'suite/chp: PASS\nsuite/import: PASS\n' | cmp <(grep ': PASS$' aak.out) -
+printf 'suite/chp: PASS\nsuite/import: PASS\n' | cmp <(sed -nE 's/^(.*: PASS) \(log: .*\/sim\.log\)$/\1/p' aak.out) -
 aak test
-printf 'suite/chp: PASS\nsuite/import: PASS\nsuite/ptype: PASS\n' | cmp <(grep ': PASS$' aak.out) -
+printf 'suite/chp: PASS\nsuite/import: PASS\nsuite/ptype: PASS\n' | cmp <(sed -nE 's/^(.*: PASS) \(log: .*\/sim\.log\)$/\1/p' aak.out) -
 aak test --all
-printf 'suite/chp: PASS\nsuite/import: PASS\nsuite/ptype: PASS\nother/chp: PASS\n' | cmp <(grep ': PASS$' aak.out) -
+printf 'suite/chp: PASS\nsuite/import: PASS\nsuite/ptype: PASS\nother/chp: PASS\n' | cmp <(sed -nE 's/^(.*: PASS) \(log: .*\/sim\.log\)$/\1/p' aak.out) -
 ptype=(build/aak-toml/logic/split/*/tests/suite/ptype/run.*/sim.log)
 other=(build/aak-toml/other/default/*/tests/other/chp/run.*/sim.log)
 test "${#ptype[@]}" -eq 2
@@ -183,7 +183,7 @@ status=0
 "$work/aak" --timeout 12s test suite/import > aak.out 2> aak.err || status=$?
 test "$status" -eq 1
 grep -Fq 'wrong DUT vector result' aak.err
-log=$(sed -n 's/^aak: test failed: test suite\/import .* (log: \(.*\))$/\1/p' aak.err)
+log=$(sed -n 's/^aak: test failed: suite\/import .* (log: \(.*\))$/\1/p' aak.err)
 test -f "$log"
 check_log "$log" 'DUT_VECTOR_RESULT=10'
 snapshot | cmp before -

@@ -54,7 +54,7 @@ test -s "$ring_product"
 expect_output 'main_test: PASS' sim
 expect_output 'main_prs_test: PASS' sim-prs
 run_aak test --all
-printf 'main_prs_test: PASS\nmain_test: PASS\n' | cmp - <(grep ': PASS$' "$work/aak.out")
+printf 'main_prs_test: PASS\nmain_test: PASS\n' | cmp - <(sed -nE 's/^(.*: PASS) \(log: .*\/sim\.log\)$/\1/p' "$work/aak.out")
 run_aak list designs
 printf 'main\tchp\n' | cmp - "$work/aak.out"
 run_aak list profiles
@@ -189,7 +189,7 @@ cmp 'generated/vector 0.txt' "$run_dir/_infile_.0"
 cmp generated/expected.txt "$run_dir/by value/expected output.txt"
 
 run_aak test --all
-printf 'alt/chp: PASS\nalt/vectors: PASS\nmain_prs_test: PASS\nmain_test: PASS\n' | cmp - <(grep ': PASS$' "$work/aak.out")
+printf 'alt/chp: PASS\nalt/vectors: PASS\nmain_prs_test: PASS\nmain_test: PASS\n' | cmp - <(sed -nE 's/^(.*: PASS) \(log: .*\/sim\.log\)$/\1/p' "$work/aak.out")
 
 run_aak --design alt --profile split clean
 test ! -e build/aak-toml/alt/split

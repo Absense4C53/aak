@@ -39,7 +39,7 @@ const usage = `Usage: aak [options] <command>
   --project-dir DIR       Project directory (default current directory)
   --design NAME           Select an aak.toml design
   --profile NAME          Select an aak.toml profile
-  --json                  Print a versioned JSON inventory for list
+  --json                  Print versioned JSON for list or an execution command
   --timeout DURATION      Lock wait and operation deadline (default 15m for sim and test, 0 otherwise)
   --sim-log-limit BYTES   Limit per simulation log (default 67108864)
 
@@ -70,7 +70,7 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 	dir := flags.String("project-dir", ".", "project directory")
 	design := flags.String("design", "", "design name")
 	profile := flags.String("profile", "", "profile name")
-	jsonList := flags.Bool("json", false, "JSON inventory")
+	jsonOutput := flags.Bool("json", false, "JSON output")
 	showVersion := flags.Bool("version", false, "show version")
 	deadline := flags.Duration("timeout", 0, "operation deadline")
 	logLimit := flags.Int64("sim-log-limit", 64<<20, "simulation log limit in bytes")
@@ -105,9 +105,21 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "aak: %v (see aak --help)\n", dispatchErr)
 		return 2
 	}
-	if *jsonList && command != "list" {
-		fmt.Fprintln(stderr, "aak: --json requires list")
+	executionCommand := command == "sim" || command == "sim-prs" || command == "test"
+	jsonExecution := *jsonOutput && executionCommand
+	if *jsonOutput && command != "list" && !executionCommand {
+		fmt.Fprintln(stderr, "aak: --json requires list or an execution command")
 		return 2
+	}
+	finishExecution := func(result *commandResult, exit int) int {
+		renderExecutionDiagnostics(stderr, result)
+		if jsonExecution {
+			if err := writeExecutionJSON(stdout, command, result); err != nil {
+				fmt.Fprintf(stderr, "aak: write execution result: %v\n", err)
+				return 1
+			}
+		}
+		return exit
 	}
 	switch command {
 	case "help":
@@ -138,6 +150,9 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 	}
 	project, err := projectDir(*dir, command == "init")
 	if err != nil {
+		if executionCommand {
+			return finishExecution(commandResultError(commandFailed, codeProjectUnavailable, err.Error()), 1)
+		}
 		fmt.Fprintf(stderr, "aak: %v\n", err)
 		return 1
 	}
@@ -154,6 +169,9 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if err := checkTOMLConfig(project); err != nil {
+		if executionCommand {
+			return finishExecution(commandResultError(commandInvalid, codeInvalidConfiguration, err.Error()), 2)
+		}
 		fmt.Fprintf(stderr, "aak: %v\n", err)
 		return 2
 	}
@@ -162,36 +180,59 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "aak: list does not accept --profile")
 			return 2
 		}
-		return listObjects(project, goal, *design, *jsonList, stdout, stderr)
+		return listObjects(project, goal, *design, *jsonOutput, stdout, stderr)
 	}
 	var build config.Configuration
 	var tests []config.SelectedTest
+	selectionCode := ""
 	scope := buildScope{*design, *profile}
 	switch command {
 	case "clean":
 		err = scope.validate()
 	case "sim", "sim-prs", "test":
-		tests, err = selectTOMLTests(project, flags.Args(), *design, *profile)
+		tests, selectionCode, err = selectTOMLTests(project, flags.Args(), *design, *profile)
 	default:
 		build, err = selectTOMLBuild(project, command, *design, *profile)
 	}
 	if err != nil {
+		if executionCommand {
+			return finishExecution(commandResultError(commandInvalid, selectionCode, err.Error()), 2)
+		}
 		fmt.Fprintf(stderr, "aak: %v\n", err)
 		return 2
 	}
 	// Configuration and discovery run synchronously. Check the shared
 	// deadline before acquiring any locks or starting Make.
 	if err := ctx.Err(); err != nil {
+		if executionCommand {
+			return finishExecution(finishCommandResult(ctx, initialTestResults(tests), err), 1)
+		}
 		fmt.Fprintf(stderr, "aak: %s failed: %v\n", goal, err)
 		return 1
 	}
+	var execution *commandResult
 	switch command {
 	case "clean":
 		err = cleanTOML(ctx, project, scope, stdout, stderr)
 	case "sim", "sim-prs", "test":
-		_, err = runTOMLTests(ctx, project, tests, *logLimit, stdin, stdout, stderr)
+		backendStdout := stdout
+		if jsonExecution {
+			// Keep machine stdout exclusive to the final document. Live PASS
+			// and raw toolchain stdout remain visible on stderr.
+			backendStdout = stderr
+		}
+		execution = runTOMLTests(ctx, project, tests, *logLimit, stdin, backendStdout, stderr)
 	default:
 		err = runTOMLMake(ctx, project, goal, build, stdin, stdout, stderr)
+	}
+	if execution != nil {
+		exit := 0
+		if execution.Status == commandInvalid {
+			exit = 2
+		} else if execution.Status != commandSucceeded {
+			exit = 1
+		}
+		return finishExecution(execution, exit)
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "aak: %s failed: %v\n", goal, err)

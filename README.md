@@ -311,7 +311,7 @@ All options go before the command. The common options are:
 | `--design NAME`, `--profile NAME` | Select a Design/Profile for the command. Empty names are rejected. |
 | `--timeout DURATION` | Lock wait and operation deadline, using Go duration syntax such as `45s` or `5m30s`. Defaults to no deadline except `sim`, `sim-prs` and `test`, which default to `15m`. `0` disables it. |
 | `--sim-log-limit BYTES` | Positive per-simulation log cap. Default `67108864` (64 MiB). |
-| `--json` | Versioned JSON output, valid only with `list`. |
+| `--json` | Versioned JSON output: inventory for `list`, final execution result for `sim`, `sim-prs` and `test`. |
 
 | Command | Action |
 | --- | --- |
@@ -349,15 +349,21 @@ written to standard error.
   required.
 - The complete selection is resolved before any work starts. Empty or ambiguous
   selections fail. Sets are sorted by Design, effective Profile and full test
-  ID. Execution is serial and stops at the first failure. Each successful test
-  prints `<ID>: PASS`.
+  ID. Execution is serial and stops at the first failure. As soon as a test
+  successfully publishes its terminal result, AAK prints
+  `<ID>: PASS (log: PATH)` with its actual `sim.log` path. Later tests may
+  still fail and make the whole command fail.
 
 ### Simulations, logs and limits
 
 Each test runs in a new directory under the combination's build tree. The
 simulator's standard output and error are combined into `sim.log` in that run
-directory. On failure AAK reports the test, Design, Profile, reason, the run's
-`sim.log` path and up to the last 4096 bytes of simulator output.
+directory. On failure AAK reports the failed, cancelled or incomplete test,
+Design, Profile, reason, and the actual `sim.log` path when one exists. A
+failed attempt with a log includes up to the last 4096 bytes of simulator
+output once. Failures without a simulator log, such as input or build
+failures, do not invent one. Raw GNU Make and toolchain diagnostics remain
+visible separately.
 
 `--sim-log-limit BYTES` caps each `sim.log`. Writing past the cap fails the
 test, even if the log already contains `ACT_TEST_PASS`. `sim_timeout` covers
@@ -465,6 +471,93 @@ registration and `aak list` do not require the vector files to exist yet. See
 working example that adds a Design, Profile and external-vector test to a
 generated project.
 
+### Machine-readable execution results
+
+`aak --json sim`, `aak --json sim-prs` and `aak --json test` print one
+versioned execution object. `list --json` remains the separate inventory
+described below. Human progress and diagnostics, including the live `PASS`
+lines, go to stderr in JSON mode. Build and simulator output also remains on
+stderr or in the existing logs, never on machine stdout. A typical failed
+command is:
+
+~~~json
+{
+  "version": 1,
+  "kind": "execution",
+  "command": "test",
+  "status": "failed",
+  "tests": [
+    {
+      "id": "suite/second",
+      "design": "logic",
+      "profile": "default",
+      "status": "failed",
+      "error": {"code": "simulation-timeout", "message": "simulation timed out ..."},
+      "run_dir": "/project/build/.../run.x",
+      "log_path": "/project/build/.../run.x/sim.log"
+    },
+    {"id": "suite/later", "design": "logic", "profile": "default", "status": "not_run"}
+  ]
+}
+~~~
+
+The top-level fields are:
+
+| Field | Presence and meaning |
+| --- | --- |
+| `version` | Required integer, initially `1`. |
+| `kind` | Required string, `"execution"`. |
+| `command` | Required string: `"sim"`, `"sim-prs"` or `"test"`. |
+| `status` | Required: `"succeeded"`, `"failed"` or `"invalid"`. |
+| `error` | Optional command error with required string fields `code` and `message`. Required for `invalid`; absent for `succeeded`. A failed command omits it when a non-passing test already explains the failure. A control failure after passing tests has its own command error. |
+| `tests` | Required array. All selected tests appear once in execution order for a valid execution, including `not_run` and `incomplete`. Configuration or selection failures found before a selection exists use an empty array. |
+
+Each test has required string fields `id`, `design`, `profile` and `status`.
+Its `error` object uses the same `code` and `message` fields and is present
+for `failed`, `cancelled` and `incomplete`, absent for `passed` and `not_run`.
+Optional string fields `run_dir` and `log_path` appear only when that actual
+path was observed; they may be absent, and their containing directory layout
+is not part of the interface.
+
+Test status and error code are separate. Status describes the disposition;
+new failure reasons can use new codes without adding statuses:
+
+| Test status | Meaning |
+| --- | --- |
+| `passed` | The simulation attempt reached a successful terminal result. It does not by itself guarantee that the whole command succeeds. |
+| `failed` | Input, simulation or its resources produced a terminal failure. Known v1 codes include `input-failed`, `simulation-failed`, `simulation-timeout` and `log-limit-exceeded`. |
+| `cancelled` | The attempt was terminated by cancellation instead of reaching a passing or failing simulation verdict. Its code is `cancelled`; the command error separately distinguishes a command deadline from cancellation. |
+| `not_run` | The selected test never started. It has no error object and is not a failed test. |
+| `incomplete` | The attempt started but has no usable terminal result. Known v1 codes are `missing-result` and `invalid-result`. |
+
+Command error codes in v1 include `deadline-exceeded`, `cancelled`,
+`control-failed`, `project-unavailable`, `invalid-configuration` and
+`invalid-selection`. Command and test errors are separate: a command deadline
+can coexist with a cancelled test, and a control error can coexist with
+passed tests. A test's error is not copied to the command.
+
+`status` and `error.code` are the machine-readable fields. `error.message`
+is informative, may change wording, and must not be parsed to classify a
+result. Codes are extensible: a v1 consumer must not reject the document
+merely because a code is unknown; it should retain the known status and
+treat the reason as unrecognized rather than as success. Unknown object
+fields must be ignored. A consumer must reject an unsupported `version` and
+must not treat an unknown status as success. A truncated document is not a
+result.
+
+Exit status still determines whether the invocation itself succeeded:
+`0` is a succeeded command, `1` is a failed command and `2` is an invalid
+configuration or selection. If the JSON cannot be completely written,
+the process exits `1` rather than reporting success. Except for that output
+failure, a syntactically valid `--json` execution invocation produces a
+result for configuration or selection errors. Errors in CLI flag syntax or
+invocation shape still use ordinary usage diagnostics. stdout is intended
+to contain only the final object when it can be written; ordinary pipes do
+not provide an atomic-write guarantee, so consumers must first verify that
+they received a complete, parseable object. stderr is human-only and is not
+a stable machine interface. Logs, tails and raw tool output are never
+embedded in the JSON object.
+
 ## Project objects and build products
 
 List objects without an ACT installation, Make or any build products:
@@ -501,8 +594,8 @@ directories `dflow/`, `decomp/` and `ring/` with `current` symbolic links to
 immutable run directories. Test run directories are under
 `tests/<test-id>/run.*/`, with `sim.log` inside each run that reached the
 simulator. `aak synth` prints the main synthesized product path and `aak netlist`
-prints the netlist path. Successful tests print `<ID>: PASS`; failure output
-includes the log path to inspect.
+prints the netlist path. Successful tests print `<ID>: PASS (log: PATH)`; a
+failed attempt with a log prints its path once before the bounded output tail.
 
 A build acquires a shared project lock and an exclusive lock for the selected
 Design/Profile combination. Tests within one combination reuse upstream

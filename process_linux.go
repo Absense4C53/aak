@@ -165,7 +165,9 @@ func supervise(ctx context.Context, cmd *exec.Cmd, stdout, stderr io.Writer, gro
 		out.Close()
 		errOut.Close()
 	}
-	if ctx.Err() != nil {
+	// Cancellation must not replace a concrete failure that was already
+	// observed (for example a log limit or a timer's exit status).
+	if cause == nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
 	// Preserve a timer's failure status even if an orphan also holds its pipe.

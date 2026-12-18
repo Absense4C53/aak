@@ -119,7 +119,10 @@ test ! -e trace
 
 expect 0 '' --timeout 10s test --all
 check_trace 'start first' 'end first' 'start second' 'end second' 'start fixed' 'end fixed' 'start last' 'end last'
-printf 'nested/first: PASS\nnested/second: PASS\nfixed: PASS\nlast: PASS\n' | cmp - case.out
+printf 'nested/first: PASS\nnested/second: PASS\nfixed: PASS\nlast: PASS\n' |
+    cmp - <(sed -E 's/^(.*: PASS) \(log: .*\/sim\.log\)$/\1/' case.out)
+test "$(grep -Ec '^[^:]+: PASS \(log: /.*/run\.[^/]+/sim\.log\)$' case.out)" -eq 4
+while IFS= read -r log; do test -f "$log"; done < <(sed -n 's/^.* (log: \(.*\))$/\1/p' case.out)
 first=(build/aak-toml/main/default/*/tests/nested/first/run.*/sim.log)
 test "${#first[@]}" -eq 1
 grep -Fq 'sim flag $# -Wlang_subst:on' "${first[0]}"
@@ -136,19 +139,23 @@ expect 2 'ambiguous profile' test --all
 test ! -s trace
 cp original.toml aak.toml
 
-AAK_CASE=fail expect 1 'test nested/second (design main, profile default)' --timeout 10s test --all
+AAK_CASE=fail expect 1 'nested/second (design main, profile default)' --timeout 10s test --all
 check_trace 'start first' 'end first' 'start second'
 log=$(failed_log)
 test -f "$log"
 grep -Fq 'mock bad result' "$log"
+grep -Fq 'mock bad result' case.err
+test "$(grep -c '^aak: test failed:' case.err)" -eq 1
+grep -Fq 'make: ***' case.err
 test "$(find build/aak-toml/main/default -path '*/first/run.*/sim.log' | wc -l)" -eq 2
 
 : > trace
 mv 'generated/vector #1 [x].txt' generated/saved
 expect 1 'stage input' --timeout 8s sim
-grep -Fq 'test nested/first (design main, profile default)' case.err
+grep -Fq 'test failed: nested/first (design main, profile default)' case.err
 grep -Fq 'vector #1 [x].txt' case.err
 grep -Fq 'no such file or directory' case.err
+! grep -Fq '(log:' case.err
 test ! -s trace
 test "$(find build/aak-toml/main/default -path '*/first/run.*' -name 'run.*' -type d | wc -l)" -eq 3
 test "$(find build/aak-toml/main/default -path '*/first/run.*/sim.log' | wc -l)" -eq 2
@@ -168,6 +175,8 @@ test ! -s trace
 mv tests/saved.sim tests/first.sim
 
 AAK_CASE=timer expect 1 'simulation timed out (SIM_TIMEOUT=.5s' --timeout 10s test nested/second
+grep -Fq ACT_TEST_PASS case.err
+test "$(grep -c '^aak: test failed:' case.err)" -eq 1
 grep -Fq ACT_TEST_PASS "$(failed_log)"
 AAK_CASE=overflow expect 1 'simulation log size limit exceeded (256 bytes)' --timeout 10s --sim-log-limit 256 test nested/second
 log=$(failed_log)
@@ -191,7 +200,8 @@ status=0
 wait "${jobs[budget]}" || status=$?
 unset 'jobs[budget]'
 test "$status" -eq 1
-grep -Fq 'test nested/second (design main, profile default): context deadline exceeded' budget.err
+grep -Fq 'aak: test command failed: context deadline exceeded' budget.err
+grep -Fq 'aak: test cancelled: nested/second (design main, profile default): context canceled' budget.err
 check_trace 'start first' 'end first' 'start second'
 cp original.toml aak.toml
 

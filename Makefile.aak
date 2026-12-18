@@ -259,7 +259,8 @@ $(chp_goals) $(prs_goals):
 	input='$($@_source)'; top='$($@_top)'; commands='$($@_sim)'; \
 	$(sim_setup); \
 	$(call simulate,command $(aak_runner) __test-sim '$($@_report)' $(aak_log_limit) '$($@_timeout)',$($@_flags)); \
-	printf '%s\n' '$($@_id): PASS'
+	status=$$?; test "$$status" -eq 0 || exit "$$status"; \
+	printf '%s: PASS (log: %s)\n' '$($@_id)' "$$work/sim.log"
 endif
 
 ifneq ($(strip $(NETLIST_TECH)),)

@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -96,6 +98,10 @@ case "${MODE:-pass}" in
 		exit 124 ;;
 	selfkill)
 		kill -KILL $$ ;;
+	selfterm)
+		kill -TERM $$ ;;
+	selfint)
+		kill -INT $$ ;;
 	term0)
 		trap 'exit 0' TERM
 		if [ "$top" = second ]; then sleep 2 & wait; fi ;;
@@ -113,36 +119,12 @@ func executionTestEnv(root, act, mode, ready, release string) []string {
 		"READY="+ready, "RELEASE="+release)
 }
 
-func readCommandLines(reader io.Reader) (<-chan string, <-chan error) {
-	lines := make(chan string, 16)
-	done := make(chan error, 1)
-	go func() {
-		defer close(lines)
-		scanner := bufio.NewScanner(reader)
-		for scanner.Scan() {
-			lines <- scanner.Text()
-		}
-		done <- scanner.Err()
-	}()
-	return lines, done
-}
-
-func awaitPassLine(t *testing.T, lines <-chan string, id string) string {
+func progressScanner(t *testing.T, pipe io.ReadCloser) *bufio.Scanner {
 	t.Helper()
-	deadline := time.After(10 * time.Second)
-	for {
-		select {
-		case line, ok := <-lines:
-			if !ok {
-				t.Fatalf("output ended before %s PASS", id)
-			}
-			if strings.HasPrefix(line, id+": PASS (log: ") && strings.HasSuffix(line, ")") {
-				return line
-			}
-		case <-deadline:
-			t.Fatalf("did not observe %s PASS while the command was running", id)
-		}
+	if err := pipe.(*os.File).SetReadDeadline(time.Now().Add(cliTestLimit)); err != nil {
+		t.Fatal(err)
 	}
+	return bufio.NewScanner(pipe)
 }
 
 func checkPassLog(t *testing.T, line, id string) string {
@@ -179,15 +161,21 @@ func TestExecutionLivePassBeforeLaterTestCompletes(t *testing.T) {
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
+	wait := startTestCLI(t, cmd)
+	lines := progressScanner(t, stdout)
+	var first string
+	for lines.Scan() {
+		if strings.HasPrefix(lines.Text(), "first: PASS (log: ") {
+			first = lines.Text()
+			break
+		}
 	}
-	markWaited := cleanupStartedCommand(t, cmd)
-	lines, scanErr := readCommandLines(stdout)
-	first := awaitPassLine(t, lines, "first")
+	if first == "" {
+		t.Fatalf("output ended before first PASS: %v", lines.Err())
+	}
 	firstLog := checkPassLog(t, first, "first")
 	if _, err := waitForFile(ready); err != nil {
-		t.Fatalf("second test did not start: %v, stderr %s", err, &stderr)
+		t.Fatalf("second test did not start: %v", err)
 	}
 	if _, err := os.Stat(release); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("second test unexpectedly completed before PASS was observed")
@@ -196,16 +184,16 @@ func TestExecutionLivePassBeforeLaterTestCompletes(t *testing.T) {
 		t.Fatal(err)
 	}
 	passes := []string{first}
-	for line := range lines {
+	for lines.Scan() {
+		line := lines.Text()
 		if strings.Contains(line, ": PASS (log: ") {
 			passes = append(passes, line)
 		}
 	}
-	if err := <-scanErr; err != nil {
+	if err := lines.Err(); err != nil {
 		t.Fatal(err)
 	}
-	waitErr := cmd.Wait()
-	markWaited()
+	waitErr := wait()
 	if waitErr != nil {
 		t.Fatalf("human run failed: %v, stderr %s", waitErr, &stderr)
 	}
@@ -245,19 +233,13 @@ func TestExecutionJSONKeepsLivePassOffStdout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	markWaited := cleanupStartedCommand(t, cmd)
-	lines, scanErr := readCommandLines(stderr)
+	wait := startTestCLI(t, cmd)
+	lines := progressScanner(t, stderr)
 	var diagnostics []string
 	var first string
 	var second string
-	for first == "" || second == "" {
-		line, ok := <-lines
-		if !ok {
-			t.Fatalf("progress ended before both PASS lines; diagnostics %q", diagnostics)
-		}
+	for lines.Scan() {
+		line := lines.Text()
 		diagnostics = append(diagnostics, line)
 		if strings.HasPrefix(line, "first: PASS (log: ") {
 			first = line
@@ -274,13 +256,10 @@ func TestExecutionJSONKeepsLivePassOffStdout(t *testing.T) {
 			second = line
 		}
 	}
-	for range lines {
-	}
-	if err := <-scanErr; err != nil {
+	if err := lines.Err(); err != nil {
 		t.Fatal(err)
 	}
-	waitErr := cmd.Wait()
-	markWaited()
+	waitErr := wait()
 	if waitErr != nil {
 		t.Fatalf("JSON run failed: %v, diagnostics %s", waitErr, strings.Join(diagnostics, "\n"))
 	}
@@ -313,25 +292,128 @@ func buildAAKForTest(t *testing.T, root string) string {
 	return binary
 }
 
-func cleanupStartedCommand(t *testing.T, cmd *exec.Cmd) func() {
-	waited := false
+const cliTestLimit = 15 * time.Second
+
+// AAK creates a separate process group for Make. Give each CLI a private
+// session so the last-resort cleanup also finds those groups and orphans.
+func startTestCLI(t *testing.T, cmd *exec.Cmd) func() error {
+	t.Helper()
+	const setChildSubreaper = 36
+	if _, _, errno := syscall.Syscall6(syscall.SYS_PRCTL, setChildSubreaper, 1, 0, 0, 0, 0); errno != 0 {
+		t.Fatal(errno)
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(cliTestLimit)
+	// Start Wait only after live StdoutPipe/StderrPipe reads finish.
+	var done chan error
+	wait := func(limit time.Duration) (error, bool) {
+		if done == nil {
+			done = make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+		}
+		timer := time.NewTimer(limit)
+		defer timer.Stop()
+		select {
+		case err := <-done:
+			return err, true
+		case <-timer.C:
+			return nil, false
+		}
+	}
+	var waited bool
 	t.Cleanup(func() {
-		if waited {
+		if waited && !t.Failed() {
 			return
 		}
-		if err := cmd.Process.Signal(os.Interrupt); err != nil {
-			_ = cmd.Process.Kill()
+		if !waited {
+			_ = cmd.Process.Signal(os.Interrupt)
+			_, waited = wait(4 * time.Second)
 		}
-		done := make(chan error, 1)
-		go func() { done <- cmd.Wait() }()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
+		killTestSession(t, cmd.Process.Pid)
+		if !waited {
+			if _, ok := wait(2 * time.Second); !ok {
+				t.Errorf("CLI Wait still blocked after killing session %d", cmd.Process.Pid)
+			}
 		}
 	})
-	return func() { waited = true }
+	return func() error {
+		t.Helper()
+		err, ok := wait(time.Until(deadline))
+		if !ok {
+			t.Fatalf("CLI exceeded independent %v test deadline", cliTestLimit)
+		}
+		waited = true
+		return err
+	}
+}
+
+func killTestSession(t *testing.T, leader int) {
+	t.Helper()
+	// Only reap descendants. The CLI itself belongs to exec.Cmd.Wait.
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(10 * time.Millisecond) {
+		entries, err := os.ReadDir("/proc")
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		found := false
+		for _, entry := range entries {
+			pid, err := strconv.Atoi(entry.Name())
+			if err != nil || pid <= 0 {
+				continue
+			}
+			sid, _, errno := syscall.Syscall(syscall.SYS_GETSID, uintptr(pid), 0, 0)
+			if errno != 0 || sid != uintptr(leader) {
+				continue
+			}
+			found = true
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			if pid != leader {
+				_, _ = syscall.Wait4(pid, nil, syscall.WNOHANG, nil)
+			}
+		}
+		if !found {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("CLI session %d did not empty", leader)
+			return
+		}
+	}
+}
+
+func runTestCLI(t *testing.T, cmd *exec.Cmd) error {
+	t.Helper()
+	wait := startTestCLI(t, cmd)
+	return wait()
+}
+
+func TestEarlyCLICleanupReapsOtherGroup(t *testing.T) {
+	ready := filepath.Join(t.TempDir(), "child")
+	t.Run("return before Wait", func(t *testing.T) {
+		// Bash job control puts the background child in its own group.
+		cmd := exec.Command("bash", "-c", `
+			set -m
+			(trap '' INT TERM; echo "$BASHPID" > "$1"; exec sleep 25) &
+			wait`, "bash", ready)
+		startTestCLI(t, cmd)
+		data, err := waitForFile(ready)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if group, err := syscall.Getpgid(pid); err != nil || group == cmd.Process.Pid {
+			t.Fatalf("expected separate group, got %d: %v", group, err)
+		}
+		// Exercise the same cleanup as a fatal assertion before Wait.
+	})
+	assertStopped(t, ready)
 }
 
 func runJSONCase(t *testing.T, binary, project, act, root, mode, limit string, args ...string) (executionDocument, string, int) {
@@ -347,7 +429,7 @@ func runJSONCase(t *testing.T, binary, project, act, root, mode, limit string, a
 	cmd.Env = executionTestEnv(root, act, mode, ready, release)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
+	err := runTestCLI(t, cmd)
 	code := 0
 	if err != nil {
 		var exit *exec.ExitError
@@ -380,6 +462,8 @@ func TestExecutionJSONFailureOutcomesAndDiagnostics(t *testing.T) {
 		{"self-124-timer-disabled", "0", "self124", "", codeSimulationFailed, 0, 2 * time.Second},
 		{"self-124-timer-enabled", ".5s", "self124", "", codeSimulationFailed, 0, 2 * time.Second},
 		{"self-sigkill", "0", "selfkill", "", codeSimulationFailed, 0, 2 * time.Second},
+		{"self-sigterm", "0", "selfterm", "", codeSimulationFailed, 0, 2 * time.Second},
+		{"self-sigint", "0", "selfint", "", codeSimulationFailed, 0, 2 * time.Second},
 		{"log-limit", "0", "flood", "128", codeLogLimitExceeded, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -393,6 +477,15 @@ func TestExecutionJSONFailureOutcomesAndDiagnostics(t *testing.T) {
 			}
 			if document.Tests[0].LogPath == "" {
 				t.Fatal("simulation failure did not include its actual log path")
+			}
+			if tc.mode == "selfterm" || tc.mode == "selfint" {
+				want := "signal: terminated"
+				if tc.mode == "selfint" {
+					want = "signal: interrupt"
+				}
+				if !strings.Contains(document.Tests[0].Error.Message, want) {
+					t.Fatalf("lost tool signal: %+v", document.Tests[0].Error)
+				}
 			}
 			if strings.Count(stderr, "aak: test ") != 1 {
 				t.Fatalf("AAK diagnostic missing or repeated: %s", stderr)
@@ -491,18 +584,14 @@ source = "tests/third.act"
 		cmd.Env = executionTestEnv(root, act, "hold", ready, release)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &stdout, &stderr
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		markWaited := cleanupStartedCommand(t, cmd)
+		wait := startTestCLI(t, cmd)
 		if _, err := waitForFile(ready); err != nil {
 			t.Fatal(err)
 		}
 		if err := cmd.Process.Signal(os.Interrupt); err != nil {
 			t.Fatal(err)
 		}
-		waitErr := cmd.Wait()
-		markWaited()
+		waitErr := wait()
 		if waitErr == nil {
 			t.Fatal("cancelled command succeeded")
 		}
@@ -570,7 +659,7 @@ func TestExecutionJSONPassedTestsCanPrecedeControlFailure(t *testing.T) {
 	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err == nil {
+	if err := runTestCLI(t, cmd); err == nil {
 		t.Fatal("control failure reported command success")
 	}
 	document := decodeExecutionDocument(t, stdout.Bytes())
@@ -604,7 +693,7 @@ func TestExecutionJSONSuccessfulRunFailsWhenOutputFails(t *testing.T) {
 	cmd.Stdout = full
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err == nil {
+	if err := runTestCLI(t, cmd); err == nil {
 		t.Fatal("unwritable result stdout reported success")
 	} else if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
 		t.Fatalf("output failure exit: %v", err)
@@ -670,7 +759,7 @@ top = "other"
 	cmd.Env = append(env, "MAKE_WRAPPER_STATE="+statePath)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err == nil {
+	if err := runTestCLI(t, cmd); err == nil {
 		t.Fatal("missing result reported success")
 	}
 	document := decodeExecutionDocument(t, stdout.Bytes())
@@ -718,7 +807,7 @@ func TestExecutionTerminalPublishFailurePreservesReasonWithoutPass(t *testing.T)
 			cmd.Env = append(executionTestEnv(root, act, tc.mode, "", ""), "TMPDIR="+temp)
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
-			err := cmd.Run()
+			err := runTestCLI(t, cmd)
 			if err == nil {
 				t.Fatalf("terminal publish failure reported success: %s", &stdout)
 			}
@@ -769,17 +858,14 @@ func TestExecutionJSONBrokenStdoutPipeReturnsOutputFailure(t *testing.T) {
 	cmd := exec.Command(binary, "--json", "--timeout", "8s", "--project-dir", project, "test", "first")
 	cmd.Env = executionTestEnv(root, act, "pass", "", "")
 	cmd.Stdout = writer
+	defer writer.Close()
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	markWaited := cleanupStartedCommand(t, cmd)
+	wait := startTestCLI(t, cmd)
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	err = cmd.Wait()
-	markWaited()
+	err = wait()
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
 		t.Fatalf("closed stdout pipe did not produce exit 1: %v", err)
@@ -810,12 +896,10 @@ func TestExecutionJSONBrokenStderrStillWritesResultAndCleansChildren(t *testing.
 	cmd := exec.Command(binary, "--json", "--timeout", "8s", "--project-dir", project, "test", "second")
 	cmd.Env = executionTestEnv(root, act, "orphan", ready, "")
 	cmd.Stderr = writer
+	defer writer.Close()
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	markWaited := cleanupStartedCommand(t, cmd)
+	wait := startTestCLI(t, cmd)
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -824,8 +908,7 @@ func TestExecutionJSONBrokenStderrStillWritesResultAndCleansChildren(t *testing.
 		t.Fatalf("orphan did not start: %v", err)
 	}
 	pid := strings.TrimSpace(string(pidData))
-	err = cmd.Wait()
-	markWaited()
+	err = wait()
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
 		t.Fatalf("broken stderr bypassed supervision: %v", err)
@@ -869,7 +952,7 @@ func TestExecutionJSONTimeoutToolFailureIsSimulationFailed(t *testing.T) {
 	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
+	err := runTestCLI(t, cmd)
 	if err == nil {
 		t.Fatal("GNU timeout failure reported success")
 	}

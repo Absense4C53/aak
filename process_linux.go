@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -100,182 +101,155 @@ func superviseDetailed(ctx context.Context, cmd *exec.Cmd, stdout, stderr io.Wri
 		cmd.Stderr.(*os.File).Close()
 	}
 
-	// Keep the exited leader waitable until group signaling is complete so its
-	// PID cannot be recycled as an unrelated process group ID. WNOWAIT also
-	// exposes the real status before our cleanup signals can change it.
-	events := make(chan supervisionEvent, 4)
+	// Each producer publishes exactly one result, even on successful EOF.
+	// The buffer fits all results, including any sent after bounded cleanup.
+	copies := 1
+	if group {
+		copies++
+	}
+	events := make(chan supervisionEvent, copies+1)
+
+	// WNOWAIT keeps the leader PID reserved through group cleanup. Join
+	// this observer before Wait, even if cancellation won the race.
+	exited := make(chan struct{})
 	go func() {
+		defer close(exited)
 		status, err := waitWithoutReaping(cmd.Process.Pid)
 		events <- supervisionEvent{exit: true, status: status, err: err}
 	}()
 
-	var copies sync.WaitGroup
 	var outputLock sync.Mutex
 	var writing int32
 	copyOutput := func(dst io.Writer, src *os.File) {
-		defer copies.Done()
 		_, err := io.Copy(serialWriter{dst, &outputLock, &writing}, src)
-		if err != nil {
-			events <- supervisionEvent{err: err}
-		}
+		events <- supervisionEvent{err: err}
 	}
-	copies.Add(1)
 	go copyOutput(stdout, out)
 	if group {
-		copies.Add(1)
 		go copyOutput(stderr, errOut)
 	}
-	drained := make(chan struct{})
-	go func() {
-		copies.Wait()
-		close(drained)
-	}()
 
-	var primary error
-	var hasFailure bool
-	var graceBeforeKill bool
-	select {
-	case event := <-events:
-		if event.exit && ctx.Err() != nil {
-			// The exit notice and a cancellation that can itself signal the
-			// process group are both present. The exit is not independent
-			// evidence; after entering the drain phase the ordering is clear.
-			primary, hasFailure = ctx.Err(), true
-			result.cause, graceBeforeKill = supervisionContext, true
-		} else if event.exit {
-			result.exitBeforeSignal = true
-			result.exitStatus = event.status
-			exitSucceeded := event.err == nil && result.exitStatus.Exited() && result.exitStatus.ExitStatus() == 0
-			if event.err != nil {
-				primary, hasFailure = event.err, true
-			} else if !exitSucceeded {
-				// The leader's own failure was observed before we sent any
-				// termination signal. Retain it even if draining or cleanup
-				// later produces another error.
-				result.cause, hasFailure = supervisionExited, true
-			}
-			waitDrain := func(grace time.Duration) (error, supervisionCause) {
-				select {
-				case <-drained:
-					return nil, supervisionExited
-				case <-ctx.Done():
-					select {
-					case <-drained:
-						return nil, supervisionExited
-					default:
-						return ctx.Err(), supervisionContext
-					}
-				case event := <-events:
-					return event.err, supervisionOutput
-				case <-time.After(grace):
-					return errOutputDrain, supervisionDrain
-				}
-			}
-			drainErr, drainCause := waitDrain(outputGrace)
-			if drainErr == errOutputDrain && atomic.LoadInt32(&writing) > 0 {
-				drainErr, drainCause = waitDrain(drainLimit - outputGrace)
-			}
-			if exitSucceeded {
-				primary, result.cause = drainErr, drainCause
-				hasFailure = drainErr != nil
-			} else if drainErr != nil {
-				// This event arrived after the independent failure. It may
-				// control the bounded cleanup grace, but does not replace it.
-				result.secondary = drainErr
-			}
-			graceBeforeKill = drainErr != nil
-		} else {
-			primary, hasFailure = event.err, true
-			result.cause = supervisionOutput
-			graceBeforeKill = true
-		}
-	case <-ctx.Done():
-		// Once cancellation is the event we act on, any exit status produced
-		// by the same group-wide signal is an outcome of that intervention.
-		// Only an exit already consumed before this branch is independent.
-		graceBeforeKill = true
-		primary, hasFailure = ctx.Err(), true
-		result.cause = supervisionContext
-	}
-
+	result, pending := waitForProcess(ctx, events, copies, &writing)
 	pid := cmd.Process.Pid
 	if group {
 		pid = -pid
 	}
-	if group || hasFailure {
+	// A drain failure still calls for grace when a prior exit is primary.
+	interrupted := result.err != nil || result.secondary != nil
+	if group || interrupted {
 		termErr := syscall.Kill(pid, syscall.SIGTERM)
-		if termErr == nil && hasFailure {
-			if group && graceBeforeKill {
+		if termErr == nil && interrupted {
+			if group {
 				// The leader can exit before TERM-resistant descendants.
 				time.Sleep(stopGrace)
-			} else if !group && !result.exitBeforeSignal {
-				timer := time.NewTimer(stopGrace)
-				waiting := true
-				for waiting {
-					select {
-					case event := <-events:
-						waiting = !event.exit
-					case <-timer.C:
-						waiting = false
-					}
+			} else {
+				select {
+				case <-exited:
+				case <-time.After(stopGrace):
 				}
-				timer.Stop()
 			}
 		}
-		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH && !hasFailure {
-			primary, hasFailure, result.cause = fmt.Errorf("terminate process group: %w", err), true, supervisionDrain
+		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+			result.recordFailure(supervisionDrain, fmt.Errorf("terminate process group: %w", err))
 		}
 	}
 
+	<-exited
 	processErr := cmd.Wait()
+	if cmd.ProcessState != nil {
+		result.finalStatus, _ = cmd.ProcessState.Sys().(syscall.WaitStatus)
+	}
+	if result.cause == supervisionExited && result.err == nil {
+		// Wait supplies the actual *exec.ExitError for an observed failure.
+		result.err = processErr
+	}
 	if group {
-		if err := reapGroup(pid); err != nil && !hasFailure {
-			primary, hasFailure, result.cause = err, true, supervisionDrain
-		}
+		result.recordFailure(supervisionDrain, reapGroup(pid))
 	}
-	select {
-	case <-drained:
-	case <-time.After(outputGrace):
-		out.Close()
-		errOut.Close()
-	}
-	if state, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok {
-		result.finalStatus = state
-	}
-	if result.cause == supervisionExited && result.exitBeforeSignal && result.exitStatus.Signaled() {
-		signal := result.exitStatus.Signal()
-		if signal == syscall.SIGTERM || signal == syscall.SIGINT {
-			// TERM/INT can be the cancellation delivered to this process group
-			// as well as the tool's own choice. Without an observed ordering
-			// that separates them, do not claim an independent tool failure.
-			// The signal is observed; the context handler may simply not have
-			// run yet when the child's notification won the race.
-			if err := ctx.Err(); err != nil {
-				primary = err
-			} else {
-				primary = fmt.Errorf("signal: %s: %w", signal, context.Canceled)
+	if pending > 0 {
+		timer := time.NewTimer(outputGrace)
+		defer timer.Stop()
+		for pending > 0 {
+			select {
+			case event := <-events:
+				pending--
+				if !event.exit {
+					result.recordFailure(supervisionOutput, event.err)
+				}
+			case <-timer.C:
+				return result // deferred closes unblock pipe readers
 			}
-			hasFailure, result.cause = true, supervisionContext
 		}
-	}
-	switch {
-	case hasFailure && result.cause == supervisionExited:
-		if primary != nil {
-			result.err = primary
-		} else {
-			result.err = processErr
-		}
-	case hasFailure:
-		result.err = primary
-	default:
-		if processErr != nil {
-			result.err = processErr
-		}
-	}
-	if result.err == nil && hasFailure {
-		result.err = errors.New("supervised process failed")
 	}
 	return result
+}
+
+func (r *supervisionResult) recordFailure(cause supervisionCause, err error) {
+	if err == nil {
+		return
+	}
+	if r.err != nil || (r.exitBeforeSignal && r.exitStatus != 0) {
+		if r.secondary == nil {
+			r.secondary = err
+		}
+		return
+	}
+	r.cause, r.err = cause, err
+}
+
+// waitForProcess observes the leader and all copies in publication order.
+// Only a failure may return with outstanding results. A nonzero leader status
+// reserves the primary error for Wait, even if draining later fails.
+func waitForProcess(ctx context.Context, events <-chan supervisionEvent, copies int, writing *int32) (supervisionResult, int) {
+	var result supervisionResult
+	pending := copies + 1
+	var drain <-chan time.Time
+	extended := false
+	for pending > 0 {
+		var event supervisionEvent
+		select {
+		case event = <-events:
+		case <-ctx.Done():
+			// Include results already published at the intervention boundary.
+			select {
+			case event = <-events:
+			default:
+				result.recordFailure(supervisionContext, ctx.Err())
+				return result, pending
+			}
+		case <-drain:
+			if !extended && atomic.LoadInt32(writing) > 0 {
+				extended = true
+				drain = time.After(drainLimit - outputGrace)
+				continue
+			}
+			result.recordFailure(supervisionDrain, errOutputDrain)
+			return result, pending
+		}
+		pending--
+		if !event.exit {
+			if event.err != nil {
+				result.recordFailure(supervisionOutput, event.err)
+				return result, pending
+			}
+			continue
+		}
+		if event.err != nil {
+			result.err = event.err
+			return result, pending
+		}
+		result.exitBeforeSignal, result.exitStatus = true, event.status
+		select {
+		case <-ctx.Done():
+			// Both observations are available before intervention. Retain
+			// a concrete failure and record the request separately.
+			result.recordFailure(supervisionContext, ctx.Err())
+			return result, pending
+		default:
+		}
+		drain = time.After(outputGrace)
+	}
+	return result, pending
 }
 
 func reapGroup(group int) error {
@@ -312,18 +286,28 @@ func (w serialWriter) Write(p []byte) (int, error) {
 }
 
 func waitWithoutReaping(pid int) (syscall.WaitStatus, error) {
-	var info [16]uint64 // Linux siginfo_t
+	// Linux UAPI siginfo_t, SIGCHLD variant (see also Go's internal
+	// syscall/unix.SiginfoChild). Native 32-bit fields avoid endian-dependent
+	// half-word extraction. The union starts at pointer alignment after
+	// signo, errno and code, with pid and uid preceding status.
+	var info [128 / 4]int32
+	const pidIndex = 2 + unsafe.Sizeof(uintptr(0))/4
+	const statusIndex = pidIndex + 2
 	const pPID = 1
 	for {
 		_, _, err := syscall.Syscall6(syscall.SYS_WAITID, pPID, uintptr(pid),
 			uintptr(unsafe.Pointer(&info)), syscall.WEXITED|syscall.WNOWAIT, 0, 0)
 		switch err {
 		case 0:
-			// Linux siginfo_t: si_code is the low 32 bits of the second
-			// word; the SIGCHLD union's si_status is the low 32 bits of the
-			// fourth word on the supported 64-bit Linux layout.
-			code := int32(uint32(info[1]))
-			status := int32(uint32(info[3]))
+			code := info[2]
+			switch runtime.GOARCH {
+			case "mips", "mipsle", "mips64", "mips64le":
+				code = info[1] // __ARCH_HAS_SWAPPED_SIGINFO
+			}
+			if info[0] != int32(syscall.SIGCHLD) || info[pidIndex] != int32(pid) {
+				return 0, fmt.Errorf("unexpected waitid result: signal %d, pid %d", info[0], info[pidIndex])
+			}
+			status := info[statusIndex]
 			switch code {
 			case 1: // CLD_EXITED
 				return syscall.WaitStatus(uint32(status) << 8), nil

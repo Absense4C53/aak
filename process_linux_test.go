@@ -6,93 +6,183 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
 )
 
-type cancelingWriter struct {
-	once   sync.Once
-	cancel context.CancelFunc
-	mu     sync.Mutex
-	data   strings.Builder
-	gate   <-chan struct{}
-	done   chan struct{}
-}
+type failingWriter struct{}
 
-func (w *cancelingWriter) Write(p []byte) (int, error) {
-	w.once.Do(w.cancel)
-	if w.gate != nil {
-		<-w.gate
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	n, err := w.data.Write(p)
-	if w.done != nil {
-		close(w.done)
-	}
-	return n, err
-}
-
-func (w *cancelingWriter) String() string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.data.String()
-}
-
-var errTestOutput = errors.New("test output sink failed")
-
-type failingWriter struct {
-	once sync.Once
-	fail func()
-}
-
-func (w *failingWriter) Write([]byte) (int, error) {
-	w.once.Do(w.fail)
-	return 0, errTestOutput
+func (failingWriter) Write([]byte) (int, error) {
+	return 0, syscall.EPIPE
 }
 
 func exitedWith(status syscall.WaitStatus, code int) bool {
 	return status.Exited() && status.ExitStatus() == code
 }
 
-func TestSupervisorPreservesObservedFailureDuringDrainCancellation(t *testing.T) {
+func TestWaitWithoutReaping(t *testing.T) {
+	for _, script := range []string{"exit 0", "exit 7", "kill -TERM $$", "kill -INT $$"} {
+		t.Run(script, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "sh", "-c", script)
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			before, err := waitWithoutReaping(cmd.Process.Pid)
+			again, secondErr := waitWithoutReaping(cmd.Process.Pid)
+			waitErr := cmd.Wait()
+			if err != nil || secondErr != nil || cmd.ProcessState == nil || ctx.Err() != nil {
+				t.Fatalf("waitid: %v, repeated: %v, Wait: %v, context: %v", err, secondErr, waitErr, ctx.Err())
+			}
+			if final := cmd.ProcessState.Sys().(syscall.WaitStatus); before != final || again != final {
+				t.Fatalf("waitid got %#x then %#x, Wait got %#x", before, again, final)
+			}
+		})
+	}
+}
+
+// The leader has already exited and every copy has finished before the
+// consumer runs. A successful EOF on one pipe cannot hide the other's error.
+func TestSupervisorCompletedCopies(t *testing.T) {
+	log, err := os.Create(filepath.Join(t.TempDir(), "sim.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	_, overflow := (&logLimitWriter{file: log, remaining: 1}).Write([]byte("ab"))
+	if !errors.Is(overflow, errLogLimit) {
+		t.Fatal(overflow)
+	}
+	for _, tc := range []struct {
+		name   string
+		status syscall.WaitStatus
+		copies []error
+		want   error
+	}{
+		{"both EOF", 0, []error{nil, nil}, nil},
+		{"broken pipe last", 0, []error{nil, syscall.EPIPE}, syscall.EPIPE},
+		{"broken pipe first", 0, []error{syscall.EPIPE, nil}, syscall.EPIPE},
+		{"combined log overflow", 0, []error{overflow}, errLogLimit},
+		{"failure then broken pipe", 7 << 8, []error{syscall.EPIPE}, syscall.EPIPE},
+		{"failure then overflow", 7 << 8, []error{overflow}, errLogLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := make(chan supervisionEvent, len(tc.copies)+1)
+			events <- supervisionEvent{exit: true, status: tc.status}
+			for _, err := range tc.copies {
+				events <- supervisionEvent{err: err}
+			}
+			result, pending := waitForProcess(context.Background(), events, len(tc.copies), new(int32))
+			if !result.exitBeforeSignal || result.exitStatus != tc.status {
+				t.Fatalf("lost exit: %+v", result)
+			}
+			if tc.status != 0 {
+				if result.cause != supervisionExited || !errors.Is(result.secondary, tc.want) {
+					t.Fatalf("later output error replaced exit or was lost: %+v", result)
+				}
+			} else if !errors.Is(result.err, tc.want) || (tc.want != nil && result.cause != supervisionOutput) ||
+				(tc.want == nil && pending != 0) {
+				t.Fatalf("copy results: %+v, outstanding %d", result, pending)
+			}
+		})
+	}
+}
+
+func TestSupervisorExitAndCancellationReadyTogether(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, status := range []syscall.WaitStatus{0, 7 << 8, syscall.WaitStatus(syscall.SIGTERM), syscall.WaitStatus(syscall.SIGINT)} {
+		events := make(chan supervisionEvent, 1)
+		events <- supervisionEvent{exit: true, status: status}
+		result, _ := waitForProcess(ctx, events, 1, new(int32))
+		if !result.exitBeforeSignal || result.exitStatus != status {
+			t.Fatalf("lost concurrent exit %#x: %+v", status, result)
+		}
+		if status == 0 {
+			if result.cause != supervisionContext || !errors.Is(result.err, context.Canceled) {
+				t.Fatalf("missed cancellation during drain: %+v", result)
+			}
+		} else if result.cause != supervisionExited || !errors.Is(result.secondary, context.Canceled) {
+			t.Fatalf("lost failure or cancellation: %+v", result)
+		}
+	}
+}
+
+func TestSupervisorCancellationDuringDrain(t *testing.T) {
+	for _, status := range []syscall.WaitStatus{0, 7 << 8, syscall.WaitStatus(syscall.SIGTERM)} {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		events := make(chan supervisionEvent)
+		done := make(chan supervisionResult, 1)
+		go func() {
+			result, _ := waitForProcess(ctx, events, 2, new(int32))
+			done <- result
+		}()
+		// The second rendezvous proves the exit was handled and draining
+		// started. The second pipe still owes a result when we cancel.
+		for _, event := range []supervisionEvent{{exit: true, status: status}, {}} {
+			select {
+			case events <- event:
+			case <-ctx.Done():
+				cancel()
+				t.Fatal("supervisor did not enter drain")
+			}
+		}
+		cancel()
+		select {
+		case result := <-done:
+			if !result.exitBeforeSignal || result.exitStatus != status {
+				t.Fatalf("lost observed status %#x: %+v", status, result)
+			}
+			if status == 0 {
+				if result.cause != supervisionContext || !errors.Is(result.err, context.Canceled) {
+					t.Fatalf("missed drain cancellation: %+v", result)
+				}
+			} else if result.cause != supervisionExited || !errors.Is(result.secondary, context.Canceled) {
+				t.Fatalf("cancellation replaced observed failure: %+v", result)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("drain did not stop")
+		}
+	}
+}
+
+func TestSupervisorCancellationTerminatesChild(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	writer := &cancelingWriter{cancel: cancel}
-	cmd := exec.Command("sh", "-c", `(sleep 0.1; echo late) & exit 7`)
-	result := superviseDetailed(ctx, cmd, writer, nil, false)
-	var exitErr *exec.ExitError
-	if !errors.As(result.err, &exitErr) || exitErr.ExitCode() != 7 {
-		t.Fatalf("observed exit 7 was replaced: %v", result.err)
+	cmd := exec.Command("sh", "-c", `echo ready; exec sleep 8`)
+	result := superviseDetailed(ctx, cmd, cancelOnWrite{cancel}, nil, false)
+	if result.cause != supervisionContext || !errors.Is(result.err, context.Canceled) || result.exitBeforeSignal ||
+		!result.finalStatus.Signaled() || result.finalStatus.Signal() != syscall.SIGTERM {
+		t.Fatalf("expected cancellation followed by TERM: %+v", result)
 	}
-	if result.cause != supervisionExited || !result.exitBeforeSignal || !exitedWith(result.exitStatus, 7) {
-		t.Fatalf("observed exit was not retained: %+v", result)
+}
+
+type cancelOnWrite struct{ cancel context.CancelFunc }
+
+func (w cancelOnWrite) Write(p []byte) (int, error) {
+	w.cancel()
+	return len(p), nil
+}
+
+// Install the trap before writing. Holding stdin open keeps the shell
+// blocked until the supervisor actually sends TERM.
+func termTrap(t *testing.T) *exec.Cmd {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, "sh", "-c", `trap 'exit 7' TERM; printf 'trigger\n'; read line`)
+	if _, err := cmd.StdinPipe(); err != nil {
+		t.Fatal(err)
 	}
-	if ctx.Err() == nil || writer.String() != "late\n" {
-		t.Fatalf("cancellation/drain did not occur as arranged: ctx=%v output=%q", ctx.Err(), writer.String())
-	}
+	return cmd
 }
 
 func TestSupervisorKeepsCancellationWhenToolExitsAfterTERM(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	ready := filepath.Join(t.TempDir(), "ready")
-	cmd := exec.Command("sh", "-c", `trap 'exit 7' TERM; printf 'ready\n' > "$1"; while :; do :; done`, "sh", ready)
-	done := make(chan supervisionResult, 1)
-	go func() { done <- superviseDetailed(ctx, cmd, nil, nil, false) }()
-	if _, err := waitForFile(ready); err != nil {
-		cancel()
-		t.Fatal(err)
-	}
-	cancel()
-	var result supervisionResult
-	select {
-	case result = <-done:
-	case <-time.After(4 * time.Second):
-		t.Fatal("cancelled process did not finish")
-	}
+	defer cancel()
+	result := superviseDetailed(ctx, termTrap(t), cancelOnWrite{cancel}, nil, false)
 	if !errors.Is(result.err, context.Canceled) || result.cause != supervisionContext || result.exitBeforeSignal {
 		t.Fatalf("post-TERM exit was treated as independent: %+v", result)
 	}
@@ -101,47 +191,13 @@ func TestSupervisorKeepsCancellationWhenToolExitsAfterTERM(t *testing.T) {
 	}
 }
 
-func TestSupervisorDistinguishesSuccessfulExitFromDrainCancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	gate := make(chan struct{})
-	writer := &cancelingWriter{cancel: cancel, gate: gate, done: make(chan struct{})}
-	cmd := exec.Command("sh", "-c", `(sleep 0.1; echo late) & exit 0`)
-	result := superviseDetailed(ctx, cmd, writer, nil, false)
-	close(gate)
-	<-writer.done
-	if !errors.Is(result.err, context.Canceled) || result.cause != supervisionContext || !result.exitBeforeSignal {
-		t.Fatalf("successful exit and drain cancellation were conflated: %+v", result)
-	}
-	if !exitedWith(result.exitStatus, 0) || !exitedWith(result.finalStatus, 0) {
-		t.Fatalf("successful status was lost: %+v", result)
-	}
-}
-
 func TestSupervisorDoesNotTreatPostInterventionExitAsToolFailure(t *testing.T) {
-	ctx := context.Background()
-	writer := &failingWriter{fail: func() {}}
-	cmd := exec.Command("sh", "-c", `trap 'exit 7' TERM; printf 'trigger\n'; while :; do :; done`)
-	result := superviseDetailed(ctx, cmd, writer, nil, false)
-	if !errors.Is(result.err, errTestOutput) || result.cause != supervisionOutput || result.exitBeforeSignal {
+	result := superviseDetailed(context.Background(), termTrap(t), failingWriter{}, nil, false)
+	if !errors.Is(result.err, syscall.EPIPE) || result.cause != supervisionOutput || result.exitBeforeSignal {
 		t.Fatalf("triggering output error was replaced: %+v", result)
 	}
 	if !exitedWith(result.finalStatus, 7) {
 		t.Fatalf("post-TERM tool status was not retained separately: %+v", result.finalStatus)
-	}
-}
-
-func TestSupervisorOutputFailureAfterObservedExitPreservesExit(t *testing.T) {
-	ctx := context.Background()
-	writer := &failingWriter{fail: func() {}}
-	cmd := exec.Command("sh", "-c", `(sleep 0.1; echo late) & exit 7`)
-	result := superviseDetailed(ctx, cmd, writer, nil, false)
-	var exitErr *exec.ExitError
-	if !errors.As(result.err, &exitErr) || exitErr.ExitCode() != 7 || result.cause != supervisionExited || !result.exitBeforeSignal {
-		t.Fatalf("later output error replaced observed exit: %+v", result)
-	}
-	if !errors.Is(result.secondary, errTestOutput) {
-		t.Fatalf("secondary output error was lost: %v", result.secondary)
 	}
 }
 
@@ -151,27 +207,12 @@ func TestSupervisorLogLimitBeforeExitKeepsResourceFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer log.Close()
-	cmd := exec.Command("sh", "-c", `trap 'exit 7' TERM; printf 'abcdef'; while :; do :; done`)
+	cmd := termTrap(t)
 	result := superviseDetailed(context.Background(), cmd, &logLimitWriter{file: log, remaining: 1}, nil, false)
 	if !errors.Is(result.err, errLogLimit) || result.cause != supervisionOutput || result.exitBeforeSignal {
 		t.Fatalf("log limit did not remain the trigger: %+v", result)
 	}
 	if !exitedWith(result.finalStatus, 7) {
 		t.Fatalf("final status after log-limit termination was lost: %+v", result.finalStatus)
-	}
-}
-
-func TestSupervisorLogLimitAfterObservedExitDoesNotReplaceExit(t *testing.T) {
-	log, err := os.Create(filepath.Join(t.TempDir(), "sim.log"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer log.Close()
-	cmd := exec.Command("sh", "-c", `(sleep 0.1; printf 'abcdef') & exit 7`)
-	result := superviseDetailed(context.Background(), cmd, &logLimitWriter{file: log, remaining: 1}, nil, false)
-	var exitErr *exec.ExitError
-	if !errors.As(result.err, &exitErr) || exitErr.ExitCode() != 7 || result.cause != supervisionExited ||
-		!result.exitBeforeSignal || !errors.Is(result.secondary, errLogLimit) {
-		t.Fatalf("late log limit replaced observed exit: %+v", result)
 	}
 }

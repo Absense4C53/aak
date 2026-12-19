@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func terminalFailure(status testStatus, code, message string) phaseOutcome {
@@ -84,13 +83,14 @@ func TestObserveTestResultUsesRecordedFacts(t *testing.T) {
 		for _, phases := range [][]string{{phaseInput}, {phaseInput, phaseSimulation}} {
 			t.Run(strings.Join(phases, "-"), func(t *testing.T) {
 				report := filepath.Join(t.TempDir(), "goal")
-				for _, phase := range phases {
-					if err := recordPhaseStart(report, phase); err != nil {
-						t.Fatal(err)
-					}
+				if err := recordPhaseStart(report, phaseInput); err != nil {
+					t.Fatal(err)
 				}
 				if len(phases) == 2 {
 					if err := recordPhaseResult(report, phaseInput, phaseOutcome{Status: testPassed}); err != nil {
+						t.Fatal(err)
+					}
+					if err := recordPhaseStart(report, phaseSimulation); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -140,6 +140,12 @@ func TestObserveTestResultUsesRecordedFacts(t *testing.T) {
 
 	t.Run("corrupt terminal is incomplete, not a guessed failure", func(t *testing.T) {
 		report := filepath.Join(t.TempDir(), "goal")
+		if err := recordPhaseStart(report, phaseInput); err != nil {
+			t.Fatal(err)
+		}
+		if err := recordPhaseResult(report, phaseInput, phaseOutcome{Status: testPassed}); err != nil {
+			t.Fatal(err)
+		}
 		if err := recordPhaseStart(report, phaseSimulation); err != nil {
 			t.Fatal(err)
 		}
@@ -159,6 +165,12 @@ func TestObserveTestResultUsesRecordedFacts(t *testing.T) {
 func TestTerminalRecordIsImmutable(t *testing.T) {
 	report := filepath.Join(t.TempDir(), "goal")
 	first := terminalFailure(testFailed, codeSimulationTimeout, "simulation timed out")
+	if err := recordPhaseStart(report, phaseInput); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordPhaseResult(report, phaseInput, phaseOutcome{Status: testPassed}); err != nil {
+		t.Fatal(err)
+	}
 	if err := recordPhaseStart(report, phaseSimulation); err != nil {
 		t.Fatal(err)
 	}
@@ -183,14 +195,14 @@ func TestCommandResultOwnsOnlyCommandFailure(t *testing.T) {
 	notRun := testResult{ID: "c", Status: testNotRun}
 
 	t.Run("item failure is not copied to the command error", func(t *testing.T) {
-		result := finishCommandResult(context.Background(), []testResult{passed, failed, notRun}, errors.New("exit status 2"))
+		result := finishCommandResult([]testResult{passed, failed, notRun}, errors.New("exit status 2"))
 		if result.Status != commandFailed || result.Error != nil {
 			t.Fatalf("unexpected command result: %+v", result)
 		}
 	})
 
 	t.Run("successful tests do not hide a control failure", func(t *testing.T) {
-		result := finishCommandResult(context.Background(), []testResult{passed}, errors.New("make supervisor failed"))
+		result := finishCommandResult([]testResult{passed}, errors.New("make supervisor failed"))
 		if result.Status != commandFailed || result.Error == nil || result.Error.Code != codeControlFailed {
 			t.Fatalf("unexpected command result: %+v", result)
 		}
@@ -200,7 +212,7 @@ func TestCommandResultOwnsOnlyCommandFailure(t *testing.T) {
 	})
 
 	t.Run("no test starts for a preparation failure", func(t *testing.T) {
-		result := finishCommandResult(context.Background(), []testResult{notRun}, errors.New("build failed"))
+		result := finishCommandResult([]testResult{notRun}, errors.New("build failed"))
 		if result.Status != commandFailed || result.Error == nil || result.Error.Code != codeControlFailed {
 			t.Fatalf("unexpected command result: %+v", result)
 		}
@@ -210,10 +222,8 @@ func TestCommandResultOwnsOnlyCommandFailure(t *testing.T) {
 	})
 
 	t.Run("command deadline stays distinct from simulation timeout", func(t *testing.T) {
-		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-		defer cancel()
 		cancelled := testResult{ID: "a", Status: testCancelled, Error: &resultError{Code: codeCancelled, Message: "context canceled"}}
-		result := finishCommandResult(ctx, []testResult{cancelled}, errors.New("exit status 1"))
+		result := finishCommandResult([]testResult{cancelled}, context.DeadlineExceeded)
 		if result.Status != commandFailed || result.Error == nil || result.Error.Code != codeDeadlineExceeded {
 			t.Fatalf("deadline was not a command error: %+v", result)
 		}
@@ -226,11 +236,139 @@ func TestCommandResultOwnsOnlyCommandFailure(t *testing.T) {
 	})
 
 	t.Run("a terminal test failure is not overwritten by a later deadline", func(t *testing.T) {
-		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-		defer cancel()
-		result := finishCommandResult(ctx, []testResult{failed, notRun}, context.DeadlineExceeded)
+		result := finishCommandResult([]testResult{failed, notRun}, context.DeadlineExceeded)
 		if result.Error != nil || result.Tests[0].Status != testFailed || result.Tests[0].Error.Code != codeSimulationTimeout {
 			t.Fatalf("later cancellation replaced the terminal failure: %+v", result)
 		}
 	})
+
+	t.Run("a determined control error is not relabelled by a later context change", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		control := errors.New("stderr write failed")
+		result := finishCommandResult([]testResult{{ID: "a", Status: testCancelled,
+			Error: &resultError{Code: codeCancelled, Message: "context canceled"}}}, control)
+		if result.Status != commandFailed || result.Error == nil || result.Error.Code != codeControlFailed ||
+			result.Error.Message != control.Error() {
+			t.Fatalf("later context state changed the established control error: %+v", result)
+		}
+		cancel()
+		if result.Error.Code != codeControlFailed {
+			t.Fatal("subsequent context changes altered a completed result")
+		}
+		_ = ctx
+	})
+}
+
+func writeRawTestRecord(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMissingOrContradictoryEvidenceCannotPass(t *testing.T) {
+	start := func(t *testing.T, report, phase string) {
+		t.Helper()
+		writeRawTestRecord(t, phaseStartPath(report, phase), "")
+	}
+	result := func(t *testing.T, report, phase, value string) {
+		t.Helper()
+		writeRawTestRecord(t, phaseResultPath(report, phase), value)
+	}
+	for name, setup := range map[string]func(*testing.T, string){
+		"simulation result only": func(t *testing.T, report string) {
+			result(t, report, phaseSimulation, `{"status":"passed"}`)
+		},
+		"input result without start": func(t *testing.T, report string) {
+			result(t, report, phaseInput, `{"status":"passed"}`)
+		},
+		"simulation result without start": func(t *testing.T, report string) {
+			start(t, report, phaseInput)
+			result(t, report, phaseInput, `{"status":"passed"}`)
+			result(t, report, phaseSimulation, `{"status":"passed"}`)
+		},
+		"simulation success after failed input": func(t *testing.T, report string) {
+			start(t, report, phaseInput)
+			result(t, report, phaseInput, `{"status":"failed","error":{"code":"input-failed","message":"bad input"}}`)
+			start(t, report, phaseSimulation)
+			result(t, report, phaseSimulation, `{"status":"passed"}`)
+		},
+		"simulation start without input result": func(t *testing.T, report string) {
+			start(t, report, phaseInput)
+			start(t, report, phaseSimulation)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			report := filepath.Join(t.TempDir(), "goal")
+			setup(t, report)
+			observed := testResult{}
+			observeErr := observeTestResult(report, &observed)
+			if observed.Status != testIncomplete || observed.Error == nil || observed.Error.Code != codeInvalidResult {
+				t.Fatalf("incomplete evidence became %+v", observed)
+			}
+			if observeErr == nil {
+				t.Fatal("contradictory evidence did not fail observation")
+			}
+		})
+	}
+
+	report := filepath.Join(t.TempDir(), "goal")
+	for _, phase := range []string{phaseInput, phaseSimulation} {
+		start(t, report, phase)
+	}
+	result(t, report, phaseInput, `{"status":"passed"}`)
+	result(t, report, phaseSimulation, `{"status":"passed"}`)
+	observed := testResult{}
+	if err := observeTestResult(report, &observed); err != nil || observed.Status != testPassed || observed.Error != nil {
+		t.Fatalf("complete chain did not pass: %v, %+v", err, observed)
+	}
+}
+
+func TestTerminalPublicationRequiresItsPhaseChain(t *testing.T) {
+	for name, publish := range map[string]func(string) error{
+		"input success": func(report string) error {
+			return recordPhaseResult(report, phaseInput, phaseOutcome{Status: testPassed})
+		},
+		"input failure": func(report string) error {
+			return recordPhaseResult(report, phaseInput, terminalFailure(testFailed, codeInputFailed, "bad input"))
+		},
+		"simulation start": func(report string) error {
+			return recordPhaseStart(report, phaseSimulation)
+		},
+		"simulation success": func(report string) error {
+			return recordPhaseResult(report, phaseSimulation, phaseOutcome{Status: testPassed})
+		},
+		"simulation failure": func(report string) error {
+			return recordPhaseResult(report, phaseSimulation, terminalFailure(testFailed, codeSimulationFailed, "exit 7"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			report := filepath.Join(t.TempDir(), "goal")
+			if err := publish(report); err == nil {
+				t.Fatal("record without prerequisite evidence was accepted")
+			}
+			if _, statErr := os.Lstat(phaseResultPath(report, phaseSimulation)); statErr == nil {
+				t.Fatal("refused simulation result left a terminal record")
+			}
+		})
+	}
+
+	report := filepath.Join(t.TempDir(), "goal")
+	if err := recordPhaseStart(report, phaseInput); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordPhaseResult(report, phaseInput, phaseOutcome{Status: testPassed}); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordPhaseStart(report, phaseSimulation); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordPhaseResult(report, phaseSimulation, terminalFailure(testFailed, codeSimulationFailed, "exit 7")); err != nil {
+		t.Fatal(err)
+	}
+	observed := testResult{}
+	if err := observeTestResult(report, &observed); err != nil || observed.Status != testFailed || observed.Error.Code != codeSimulationFailed {
+		t.Fatalf("valid chain was refused: %v, %+v", err, observed)
+	}
 }

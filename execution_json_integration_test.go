@@ -62,7 +62,27 @@ case "${MODE:-pass}" in
 	hold)
 		if [ "$top" = second ]; then
 			printf 'ready\n' > "$READY"
+			printf '%s\n' "$$" > "$READY.pid"
 			while [ ! -e "$RELEASE" ]; do sleep 0.02; done
+		fi ;;
+	publishpass)
+		if [ "$top" = second ]; then
+			for start in "$TMPDIR"/aak-plan-*/aak-run-0.simulation.start; do
+				chmod 500 "$(dirname "$start")"
+			done
+		fi ;;
+	publishfail)
+		if [ "$top" = second ]; then
+			for start in "$TMPDIR"/aak-plan-*/aak-run-0.simulation.start; do
+				chmod 500 "$(dirname "$start")"
+			done
+			printf 'TOOL_FAILED_7\n'
+			exit 7
+		fi ;;
+	orphan)
+		if [ "$top" = second ]; then
+			( trap '' TERM; printf '%s\n' "$BASHPID" > "$READY.pid"; exec sleep 30 ) </dev/null >/dev/null 2>&1 &
+			while [ ! -s "$READY.pid" ]; do sleep 0.01; done
 		fi ;;
 	fail)
 		if [ "$top" = second ]; then printf 'ASSERTION failed: mock bad result\n'; fi ;;
@@ -70,6 +90,18 @@ case "${MODE:-pass}" in
 		if [ "$top" = second ]; then head -c 16384 /dev/zero | tr '\000' x; fi ;;
 	timer)
 		if [ "$top" = second ]; then sleep 2; fi ;;
+	stubborn)
+		if [ "$top" = second ]; then trap '' TERM; sleep 5; fi ;;
+	self124)
+		exit 124 ;;
+	selfkill)
+		kill -KILL $$ ;;
+	term0)
+		trap 'exit 0' TERM
+		if [ "$top" = second ]; then sleep 2 & wait; fi ;;
+	term7)
+		trap 'exit 7' TERM
+		if [ "$top" = second ]; then sleep 2 & wait; fi ;;
 esac
 `, 0755)
 	return act
@@ -139,7 +171,7 @@ func TestExecutionLivePassBeforeLaterTestCompletes(t *testing.T) {
 	project := newJSONTestProject(t, root, "live-human", "0")
 	ready := filepath.Join(root, "ready")
 	release := filepath.Join(root, "release")
-	cmd := exec.Command(binary, "--project-dir", project, "test", "--all")
+	cmd := exec.Command(binary, "--timeout", "5s", "--project-dir", project, "test", "--all")
 	cmd.Env = executionTestEnv(root, act, "hold", ready, release)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -150,15 +182,14 @@ func TestExecutionLivePassBeforeLaterTestCompletes(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	markWaited := cleanupStartedCommand(t, cmd)
 	lines, scanErr := readCommandLines(stdout)
 	first := awaitPassLine(t, lines, "first")
 	firstLog := checkPassLog(t, first, "first")
 	if _, err := waitForFile(ready); err != nil {
-		cmd.Process.Kill()
 		t.Fatalf("second test did not start: %v, stderr %s", err, &stderr)
 	}
 	if _, err := os.Stat(release); !errors.Is(err, os.ErrNotExist) {
-		cmd.Process.Kill()
 		t.Fatal("second test unexpectedly completed before PASS was observed")
 	}
 	if err := os.WriteFile(release, nil, 0600); err != nil {
@@ -173,8 +204,10 @@ func TestExecutionLivePassBeforeLaterTestCompletes(t *testing.T) {
 	if err := <-scanErr; err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Wait(); err != nil {
-		t.Fatalf("human run failed: %v, stderr %s", err, &stderr)
+	waitErr := cmd.Wait()
+	markWaited()
+	if waitErr != nil {
+		t.Fatalf("human run failed: %v, stderr %s", waitErr, &stderr)
 	}
 	if len(passes) != 2 {
 		t.Fatalf("expected one live line per pass, got %q", passes)
@@ -205,7 +238,7 @@ func TestExecutionJSONKeepsLivePassOffStdout(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer output.Close()
-	cmd := exec.Command(binary, "--json", "--project-dir", project, "test", "--all")
+	cmd := exec.Command(binary, "--json", "--timeout", "5s", "--project-dir", project, "test", "--all")
 	cmd.Env = executionTestEnv(root, act, "hold", ready, release)
 	cmd.Stdout = output
 	stderr, err := cmd.StderrPipe()
@@ -215,6 +248,7 @@ func TestExecutionJSONKeepsLivePassOffStdout(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	markWaited := cleanupStartedCommand(t, cmd)
 	lines, scanErr := readCommandLines(stderr)
 	var diagnostics []string
 	var first string
@@ -228,11 +262,9 @@ func TestExecutionJSONKeepsLivePassOffStdout(t *testing.T) {
 		if strings.HasPrefix(line, "first: PASS (log: ") {
 			first = line
 			if _, err := waitForFile(ready); err != nil {
-				cmd.Process.Kill()
 				t.Fatalf("second test did not start: %v", err)
 			}
 			if info, err := output.Stat(); err != nil || info.Size() != 0 {
-				cmd.Process.Kill()
 				t.Fatalf("JSON appeared before command completion: %v, %v", info, err)
 			}
 			if err := os.WriteFile(release, nil, 0600); err != nil {
@@ -247,8 +279,10 @@ func TestExecutionJSONKeepsLivePassOffStdout(t *testing.T) {
 	if err := <-scanErr; err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Wait(); err != nil {
-		t.Fatalf("JSON run failed: %v, diagnostics %s", err, strings.Join(diagnostics, "\n"))
+	waitErr := cmd.Wait()
+	markWaited()
+	if waitErr != nil {
+		t.Fatalf("JSON run failed: %v, diagnostics %s", waitErr, strings.Join(diagnostics, "\n"))
 	}
 	if strings.Count(strings.Join(diagnostics, "\n"), ": PASS (log: ") != 2 {
 		t.Fatalf("live PASS missing or repeated on stderr: %q", diagnostics)
@@ -279,11 +313,32 @@ func buildAAKForTest(t *testing.T, root string) string {
 	return binary
 }
 
+func cleanupStartedCommand(t *testing.T, cmd *exec.Cmd) func() {
+	waited := false
+	t.Cleanup(func() {
+		if waited {
+			return
+		}
+		if err := cmd.Process.Signal(os.Interrupt); err != nil {
+			_ = cmd.Process.Kill()
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			_ = cmd.Process.Kill()
+			<-done
+		}
+	})
+	return func() { waited = true }
+}
+
 func runJSONCase(t *testing.T, binary, project, act, root, mode, limit string, args ...string) (executionDocument, string, int) {
 	t.Helper()
 	ready := filepath.Join(root, "ready-"+mode)
 	release := filepath.Join(root, "release-"+mode)
-	commandArgs := []string{"--json", "--project-dir", project}
+	commandArgs := []string{"--json", "--timeout", "8s", "--project-dir", project}
 	if limit != "" {
 		commandArgs = append(commandArgs, "--sim-log-limit", limit)
 	}
@@ -315,14 +370,23 @@ func TestExecutionJSONFailureOutcomesAndDiagnostics(t *testing.T) {
 	binary := buildAAKForTest(t, root)
 	for _, tc := range []struct {
 		name, timeout, mode, limit, code string
+		minElapsed, maxElapsed           time.Duration
 	}{
-		{"simulation", "0", "fail", "", codeSimulationFailed},
-		{"timeout", ".2s", "timer", "", codeSimulationTimeout},
-		{"log-limit", "0", "flood", "128", codeLogLimitExceeded},
+		{"simulation", "0", "fail", "", codeSimulationFailed, 0, 0},
+		{"timeout-term", ".2s", "timer", "", codeSimulationFailed, 0, 2 * time.Second},
+		{"timeout-kill", ".1s", "stubborn", "", codeSimulationFailed, 1500 * time.Millisecond, 5 * time.Second},
+		{"timeout-term-child-exits-0", ".1s", "term0", "", codeSimulationFailed, 0, 2 * time.Second},
+		{"timeout-term-child-exits-7", ".1s", "term7", "", codeSimulationFailed, 0, 2 * time.Second},
+		{"self-124-timer-disabled", "0", "self124", "", codeSimulationFailed, 0, 2 * time.Second},
+		{"self-124-timer-enabled", ".5s", "self124", "", codeSimulationFailed, 0, 2 * time.Second},
+		{"self-sigkill", "0", "selfkill", "", codeSimulationFailed, 0, 2 * time.Second},
+		{"log-limit", "0", "flood", "128", codeLogLimitExceeded, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			project := newJSONTestProject(t, root, "failure-"+tc.name, tc.timeout)
+			started := time.Now()
 			document, stderr, exit := runJSONCase(t, binary, project, act, root, tc.mode, tc.limit, "test", "second")
+			elapsed := time.Since(started)
 			if exit != 1 || document.Status != commandFailed || document.Error != nil || len(document.Tests) != 1 ||
 				document.Tests[0].Status != testFailed || document.Tests[0].Error == nil || document.Tests[0].Error.Code != tc.code {
 				t.Fatalf("exit %d, result %+v", exit, document)
@@ -339,6 +403,17 @@ func TestExecutionJSONFailureOutcomesAndDiagnostics(t *testing.T) {
 			if tc.mode == "fail" && !strings.Contains(stderr, "make: ***") {
 				t.Fatalf("raw GNU Make error was removed: %s", stderr)
 			}
+			if tc.minElapsed > 0 && elapsed < tc.minElapsed {
+				t.Fatalf("kill-after elapsed %v, want at least %v", elapsed, tc.minElapsed)
+			}
+			if tc.maxElapsed > 0 && elapsed > tc.maxElapsed {
+				t.Fatalf("simulation was not terminated within %v: %v", tc.maxElapsed, elapsed)
+			}
+			candidateForTimeout := tc.mode == "timer" || tc.mode == "stubborn" ||
+				tc.mode == "term0" || tc.mode == "term7" || tc.mode == "self124" || tc.mode == "selfkill"
+			if candidateForTimeout && !strings.Contains(stderr, "cannot be determined reliably") {
+				t.Fatalf("uncertain timeout diagnostics lost their boundary: %s", stderr)
+			}
 		})
 	}
 
@@ -352,6 +427,35 @@ func TestExecutionJSONFailureOutcomesAndDiagnostics(t *testing.T) {
 			document.Tests[0].Status != testFailed || document.Tests[0].Error.Code != codeInputFailed ||
 			document.Tests[0].LogPath != "" || strings.Contains(stderr, "(log:") {
 			t.Fatalf("exit %d, result %+v, stderr %s", exit, document, stderr)
+		}
+	})
+
+	t.Run("simulation commands preparation", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("permission-based read failure is not reliable as root")
+		}
+		project := newJSONTestProject(t, root, "failure-sim-commands", "0")
+		configPath := filepath.Join(project, "aak.toml")
+		data, err := os.ReadFile(configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated := strings.Replace(string(data), "top = \"first\"", "top = \"first\"\nsim = \"tests/first.sim\"", 1)
+		if updated == string(data) {
+			t.Fatal("first test has no top to extend")
+		}
+		writeTestFile(t, configPath, updated, 0644)
+		simFile := filepath.Join(project, "tests/first.sim")
+		writeTestFile(t, simFile, "cycle\n", 0000)
+		document, stderr, exit := runJSONCase(t, binary, project, act, root, "pass", "", "test", "first")
+		if exit != 1 || document.Status != commandFailed || document.Error != nil ||
+			len(document.Tests) != 1 || document.Tests[0].Status != testFailed ||
+			document.Tests[0].Error == nil || document.Tests[0].Error.Code != codeInputFailed ||
+			document.Tests[0].LogPath != "" || strings.Contains(stderr, "(log:") {
+			t.Fatalf("exit %d, result %+v, stderr %s", exit, document, stderr)
+		}
+		if !strings.Contains(stderr, "simulation commands:") {
+			t.Fatalf("command preparation failure lost its reason: %s", stderr)
 		}
 	})
 
@@ -380,30 +484,32 @@ source = "tests/third.act"
 	})
 
 	t.Run("cancel", func(t *testing.T) {
-		project := newJSONTestProject(t, root, "cancel", "0")
+		project := newJSONTestProject(t, root, "cancel", "5s")
 		ready := filepath.Join(root, "ready-cancel")
 		release := filepath.Join(root, "release-cancel")
-		cmd := exec.Command(binary, "--json", "--project-dir", project, "test", "second")
+		cmd := exec.Command(binary, "--json", "--timeout", "8s", "--project-dir", project, "test", "second")
 		cmd.Env = executionTestEnv(root, act, "hold", ready, release)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &stdout, &stderr
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
+		markWaited := cleanupStartedCommand(t, cmd)
 		if _, err := waitForFile(ready); err != nil {
-			cmd.Process.Kill()
 			t.Fatal(err)
 		}
 		if err := cmd.Process.Signal(os.Interrupt); err != nil {
 			t.Fatal(err)
 		}
-		if err := cmd.Wait(); err == nil {
+		waitErr := cmd.Wait()
+		markWaited()
+		if waitErr == nil {
 			t.Fatal("cancelled command succeeded")
 		}
 		document := decodeExecutionDocument(t, stdout.Bytes())
 		if document.Status != commandFailed || document.Error == nil || document.Error.Code != codeCancelled ||
 			len(document.Tests) != 1 || document.Tests[0].Status != testCancelled {
-			t.Fatalf("unexpected cancel result: %+v", document)
+			t.Fatalf("unexpected cancel result: %+v, stderr %s", document, &stderr)
 		}
 		if !strings.Contains(stderr.String(), "aak: test command failed:") ||
 			!strings.Contains(stderr.String(), "aak: test cancelled:") {
@@ -454,7 +560,7 @@ func TestExecutionJSONPassedTestsCanPrecedeControlFailure(t *testing.T) {
 		"if [ \"$status\" -eq 0 ]; then echo 'mock make control failure' >&2; exit 7; fi\nexit \"$status\"\n", 0755)
 	ready := filepath.Join(root, "ready-control")
 	release := filepath.Join(root, "release-control")
-	cmd := exec.Command(binary, "--json", "--project-dir", project, "test", "second")
+	cmd := exec.Command(binary, "--json", "--timeout", "8s", "--project-dir", project, "test", "second")
 	env := executionTestEnv(root, act, "pass", ready, release)
 	for i := range env {
 		if strings.HasPrefix(env[i], "PATH=") {
@@ -493,7 +599,7 @@ func TestExecutionJSONSuccessfulRunFailsWhenOutputFails(t *testing.T) {
 		t.Skip(err)
 	}
 	defer full.Close()
-	cmd := exec.Command(binary, "--json", "--project-dir", project, "test", "first")
+	cmd := exec.Command(binary, "--json", "--timeout", "8s", "--project-dir", project, "test", "first")
 	cmd.Env = executionTestEnv(root, act, "pass", "", "")
 	cmd.Stdout = full
 	var stderr bytes.Buffer
@@ -505,5 +611,274 @@ func TestExecutionJSONSuccessfulRunFailsWhenOutputFails(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "write execution result") {
 		t.Fatalf("output failure was not reported: %s", &stderr)
+	}
+}
+
+func TestExecutionMissingGroupResultStopsBeforeNextCombination(t *testing.T) {
+	for _, tool := range []string{"make", "timeout"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(err)
+		}
+	}
+	root := t.TempDir()
+	act := writeExecutionMock(t, root)
+	binary := buildAAKForTest(t, root)
+	project := newJSONTestProject(t, root, "missing-group", "0")
+	configPath := filepath.Join(project, "aak.toml")
+	configured, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := strings.Index(string(configured), "[tests.second]")
+	if cut < 0 {
+		t.Fatal("test fixture has no second test")
+	}
+	writeTestFile(t, configPath, string(configured[:cut])+`
+[designs.other]
+source = "src/main.act"
+top = "main"
+flow = "chp"
+sim_test = "other"
+[tests.other]
+design = "other"
+source = "tests/other.act"
+top = "other"
+`, 0644)
+	writeTestFile(t, filepath.Join(project, "tests/other.act"), "", 0644)
+	realMake, err := exec.LookPath("make")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(root, "missing-result-make")
+	if err := os.MkdirAll(bin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(bin, "make"), "#!/bin/sh\n"+realMake+" \"$@\"\nstatus=$?\n"+
+		"state=${MAKE_WRAPPER_STATE:?}\ncount=0\nif test -f \"$state\"; then count=$(cat \"$state\"); fi\n"+
+		"if test \"$status\" -eq 0 && test \"$count\" -eq 0; then\n"+
+		"  for arg do case \"$arg\" in */plan.mk) plan=$arg;; esac; done\n"+
+		"  rm -f -- \"${plan%/*}/aak-run-0.simulation.result\"\n"+
+		"fi\necho $((count+1)) > \"$state\"\nexit \"$status\"\n", 0755)
+	statePath := filepath.Join(root, "make-count")
+	cmd := exec.Command(binary, "--json", "--timeout", "10s", "--project-dir", project, "test", "--all")
+	env := executionTestEnv(root, act, "pass", "", "")
+	for i := range env {
+		if strings.HasPrefix(env[i], "PATH=") {
+			env[i] = "PATH=" + bin + ":" + strings.TrimPrefix(env[i], "PATH=")
+		}
+	}
+	cmd.Env = append(env, "MAKE_WRAPPER_STATE="+statePath)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err == nil {
+		t.Fatal("missing result reported success")
+	}
+	document := decodeExecutionDocument(t, stdout.Bytes())
+	if document.Status != commandFailed || document.Error == nil || document.Error.Code != codeControlFailed ||
+		len(document.Tests) != 2 || document.Tests[0].ID != "first" ||
+		document.Tests[0].Status != testIncomplete || document.Tests[0].Error.Code != codeMissingResult ||
+		document.Tests[1].ID != "other" || document.Tests[1].Status != testNotRun {
+		t.Fatalf("missing result continued execution: %+v", document)
+	}
+	count, err := os.ReadFile(statePath)
+	if err != nil || strings.TrimSpace(string(count)) != "1" {
+		t.Fatalf("next combination invoked Make: count %q, err %v", count, err)
+	}
+}
+
+func TestExecutionTerminalPublishFailurePreservesReasonWithoutPass(t *testing.T) {
+	for _, tool := range []string{"make", "timeout"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(err)
+		}
+	}
+	root := t.TempDir()
+	act := writeExecutionMock(t, root)
+	binary := buildAAKForTest(t, root)
+	for name, tc := range map[string]struct {
+		mode, marker, helperDiagnostic string
+		toolFailure                    bool
+	}{
+		"successful tool cannot publish pass": {"publishpass", "ACT_TEST_PASS", "record simulation result", false},
+		"failed tool keeps its reason":        {"publishfail", "TOOL_FAILED_7", "exit status 7", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			project := newJSONTestProject(t, root, "publish-"+tc.mode, "0")
+			temp := filepath.Join(root, "tmp-"+tc.mode)
+			if err := os.MkdirAll(temp, 0755); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				directories, _ := filepath.Glob(filepath.Join(temp, "aak-plan-*"))
+				for _, directory := range directories {
+					_ = os.Chmod(directory, 0700)
+				}
+			}()
+			cmd := exec.Command(binary, "--json", "--timeout", "10s", "--project-dir", project, "test", "second")
+			cmd.Env = append(executionTestEnv(root, act, tc.mode, "", ""), "TMPDIR="+temp)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			if err == nil {
+				t.Fatalf("terminal publish failure reported success: %s", &stdout)
+			}
+			if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
+				t.Fatalf("terminal publish failure exit: %v", err)
+			}
+			document := decodeExecutionDocument(t, stdout.Bytes())
+			if document.Status != commandFailed || document.Error == nil || document.Error.Code != codeControlFailed ||
+				len(document.Tests) != 1 || document.Tests[0].Status != testIncomplete ||
+				document.Tests[0].Error == nil || document.Tests[0].Error.Code != codeMissingResult ||
+				document.Tests[0].LogPath == "" {
+				t.Fatalf("published failure changed evidence: %+v", document)
+			}
+			diagnostics := stderr.String()
+			if strings.Contains(diagnostics, "second: PASS (log:") {
+				t.Fatalf("PASS was printed without a published success terminal: %s", diagnostics)
+			}
+			if strings.Count(diagnostics, tc.marker) != 1 {
+				t.Fatalf("tool output tail missing or repeated: %s", diagnostics)
+			}
+			if !strings.Contains(diagnostics, tc.helperDiagnostic) || !strings.Contains(diagnostics, "aak: test incomplete:") {
+				t.Fatalf("known failure or incomplete diagnosis was lost: %s", diagnostics)
+			}
+			if tc.toolFailure && (!strings.Contains(diagnostics, "exit status 7 (log: ") || !strings.Contains(diagnostics, "TOOL_FAILED_7")) {
+				t.Fatalf("actual tool failure reason was not retained: %s", diagnostics)
+			}
+		})
+	}
+}
+
+func TestExecutionJSONBrokenStdoutPipeReturnsOutputFailure(t *testing.T) {
+	for _, tool := range []string{"make", "timeout"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(err)
+		}
+	}
+	root := t.TempDir()
+	act := writeExecutionMock(t, root)
+	binary := buildAAKForTest(t, root)
+	project := newJSONTestProject(t, root, "broken-stdout", "0")
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(binary, "--json", "--timeout", "8s", "--project-dir", project, "test", "first")
+	cmd.Env = executionTestEnv(root, act, "pass", "", "")
+	cmd.Stdout = writer
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	markWaited := cleanupStartedCommand(t, cmd)
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	err = cmd.Wait()
+	markWaited()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("closed stdout pipe did not produce exit 1: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "write execution result") {
+		t.Fatalf("closed stdout was not reported as result-write failure: %s", &stderr)
+	}
+}
+
+func TestExecutionJSONBrokenStderrStillWritesResultAndCleansChildren(t *testing.T) {
+	for _, tool := range []string{"make", "timeout"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(err)
+		}
+	}
+	root := t.TempDir()
+	act := writeExecutionMock(t, root)
+	binary := buildAAKForTest(t, root)
+	project := newJSONTestProject(t, root, "broken-stderr", "0")
+	ready := filepath.Join(root, "orphan-ready")
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(binary, "--json", "--timeout", "8s", "--project-dir", project, "test", "second")
+	cmd.Env = executionTestEnv(root, act, "orphan", ready, "")
+	cmd.Stderr = writer
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	markWaited := cleanupStartedCommand(t, cmd)
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pidData, err := waitForFile(ready + ".pid")
+	if err != nil {
+		t.Fatalf("orphan did not start: %v", err)
+	}
+	pid := strings.TrimSpace(string(pidData))
+	err = cmd.Wait()
+	markWaited()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("broken stderr bypassed supervision: %v", err)
+	}
+	document := decodeExecutionDocument(t, stdout.Bytes())
+	if document.Status != commandFailed || document.Error == nil || document.Error.Code != codeControlFailed {
+		t.Fatalf("stdout result did not report command failure: %+v", document)
+	}
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat("/proc/" + pid); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("supervised child %s survived broken stderr handling", pid)
+		}
+	}
+}
+
+func TestExecutionJSONTimeoutToolFailureIsSimulationFailed(t *testing.T) {
+	for _, tool := range []string{"make", "timeout"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(err)
+		}
+	}
+	root := t.TempDir()
+	act := writeExecutionMock(t, root)
+	binary := buildAAKForTest(t, root)
+	project := newJSONTestProject(t, root, "timeout-tool-failure", "0")
+	wrapper := filepath.Join(root, "timeout-failure-bin")
+	if err := os.MkdirAll(wrapper, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(wrapper, "timeout"), "#!/bin/sh\necho 'mock timeout execution failure' >&2\nexit 125\n", 0755)
+	cmd := exec.Command(binary, "--json", "--timeout", "8s", "--project-dir", project, "test", "second")
+	env := executionTestEnv(root, act, "pass", "", "")
+	for i := range env {
+		if strings.HasPrefix(env[i], "PATH=") {
+			env[i] = "PATH=" + wrapper + ":" + strings.TrimPrefix(env[i], "PATH=")
+		}
+	}
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if err == nil {
+		t.Fatal("GNU timeout failure reported success")
+	}
+	document := decodeExecutionDocument(t, stdout.Bytes())
+	if document.Status != commandFailed || len(document.Tests) != 1 || document.Tests[0].Status != testFailed ||
+		document.Tests[0].Error == nil || document.Tests[0].Error.Code != codeSimulationFailed {
+		t.Fatalf("timeout tool failure was not simulation-failed: %+v", document)
+	}
+	if !strings.Contains(document.Tests[0].Error.Message, "125") {
+		t.Fatalf("raw timeout tool status was lost: %s", document.Tests[0].Error.Message)
 	}
 }

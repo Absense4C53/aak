@@ -365,6 +365,10 @@ output once. Failures without a simulator log, such as input or build
 failures, do not invent one. Raw GNU Make and toolchain diagnostics remain
 visible separately.
 
+An explicit `.sim` command file is read and staged during the input phase.
+An unreadable or disappearing command source is therefore an input failure,
+before simulation starts; the simulator never reads the original file later.
+
 `--sim-log-limit BYTES` caps each `sim.log`. Writing past the cap fails the
 test, even if the log already contains `ACT_TEST_PASS`. `sim_timeout` covers
 each simulator invocation and uses GNU `timeout` duration syntax; it defaults to
@@ -378,6 +382,18 @@ in progress: that call must return before AAK can observe the cancellation or
 deadline and fail. AAK checks the shared deadline after selection before
 acquiring locks or starting Make.
 
+GNU `timeout` still enforces `sim_timeout` with its existing TERM, kill-after,
+KILL and process-group behaviour. AAK does not treat a process exit status
+alone as proof that the original simulation limit expired: a command can
+voluntarily return the same status, and GNU `timeout` also handles other
+termination signals through the same cleanup path. The current backend
+therefore reports such simulation terminations as `simulation-failed` unless
+a separately established cause such as command cancellation, the overall
+deadline, log limit or output failure applies. It may mention the configured
+timer and the uncertainty in the human message, without presenting expiry as
+a fact. The simulation limit and the overall command deadline remain separate
+mechanisms.
+
 The CLI supervises each Make invocation as a Linux process group. Cancellation
 or a command deadline sends TERM, allows a bounded shutdown, then sends KILL and
 reaps remaining group members. A simulator timeout or log overflow stops the
@@ -387,6 +403,14 @@ cause a drain timeout. A process that deliberately leaves the process group
 (for example with `setsid`) may survive. The log limit applies to each captured
 `sim.log`; build products and accumulated run directories have their own disk
 footprint.
+
+Supervision keeps a process exit observed before it sends any termination
+signal distinct from exit status observed after its own TERM or KILL. A later
+cancellation or cleanup event does not replace an already observed failure.
+Conversely, an exit status that appears only after supervision terminates the
+process is not reported as an independent tool failure. When those events
+arrive together and their order cannot be established, AAK uses the
+conservative cause rather than claiming a precise chronology.
 
 ### ACT configuration
 
@@ -492,7 +516,7 @@ command is:
       "design": "logic",
       "profile": "default",
       "status": "failed",
-      "error": {"code": "simulation-timeout", "message": "simulation timed out ..."},
+      "error": {"code": "simulation-failed", "message": "exit status 7"},
       "run_dir": "/project/build/.../run.x",
       "log_path": "/project/build/.../run.x/sim.log"
     },
@@ -525,7 +549,7 @@ new failure reasons can use new codes without adding statuses:
 | Test status | Meaning |
 | --- | --- |
 | `passed` | The simulation attempt reached a successful terminal result. It does not by itself guarantee that the whole command succeeds. |
-| `failed` | Input, simulation or its resources produced a terminal failure. Known v1 codes include `input-failed`, `simulation-failed`, `simulation-timeout` and `log-limit-exceeded`. |
+| `failed` | Input, simulation or its resources produced a terminal failure. Known v1 codes include `input-failed`, `simulation-failed`, `simulation-timeout` and `log-limit-exceeded`. The code `simulation-timeout` remains reserved for a backend that can reliably establish timer expiry; the current GNU timeout backend does not emit it and uses `simulation-failed` conservatively. |
 | `cancelled` | The attempt was terminated by cancellation instead of reaching a passing or failing simulation verdict. Its code is `cancelled`; the command error separately distinguishes a command deadline from cancellation. |
 | `not_run` | The selected test never started. It has no error object and is not a failed test. |
 | `incomplete` | The attempt started but has no usable terminal result. Known v1 codes are `missing-result` and `invalid-result`. |
@@ -550,13 +574,21 @@ Exit status still determines whether the invocation itself succeeded:
 configuration or selection. If the JSON cannot be completely written,
 the process exits `1` rather than reporting success. Except for that output
 failure, a syntactically valid `--json` execution invocation produces a
-result for configuration or selection errors. Errors in CLI flag syntax or
-invocation shape still use ordinary usage diagnostics. stdout is intended
+result for configuration or selection errors, including an explicitly empty
+`--design` or `--profile` value (`invalid-selection`). Errors in CLI flag
+syntax or invocation shape still use ordinary usage diagnostics. stdout is intended
 to contain only the final object when it can be written; ordinary pipes do
 not provide an atomic-write guarantee, so consumers must first verify that
 they received a complete, parseable object. stderr is human-only and is not
 a stable machine interface. Logs, tails and raw tool output are never
 embedded in the JSON object.
+
+A closed stdout pipe is a result-write failure: the command exits `1` without
+being terminated by SIGPIPE. If stderr is closed while AAK is forwarding live
+progress or raw output, that forwarding failure is handled by the normal
+supervision path: its processes are terminated and reaped. If stdout remains
+writable, the final result reports the command failure and the process exits
+`1`. If no stderr output was required, a successful command is unaffected.
 
 ## Project objects and build products
 

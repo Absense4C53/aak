@@ -59,7 +59,7 @@ func initialTestResults(tests []config.SelectedTest) []testResult {
 func runTOMLTests(ctx context.Context, project string, tests []config.SelectedTest, logLimit int64, stdin *os.File, stdout, stderr io.Writer) *commandResult {
 	results := initialTestResults(tests)
 	err := runTestGroups(ctx, project, tests, results, logLimit, stdin, stdout, stderr)
-	return finishCommandResult(ctx, results, err)
+	return finishCommandResult(results, err)
 }
 
 func runTestGroups(ctx context.Context, project string, tests []config.SelectedTest, results []testResult, logLimit int64, stdin *os.File, stdout, stderr io.Writer) error {
@@ -84,6 +84,11 @@ func runTestGroups(ctx context.Context, project string, tests []config.SelectedT
 		group := results[start:end]
 		if err := runTestGroup(ctx, root, projectLock, scope, tests[start:end], group, logLimit, stdin, stdout, stderr); err != nil {
 			return err
+		}
+		for _, result := range group {
+			if result.Status != testPassed {
+				return fmt.Errorf("test %s did not produce a successful result (%s)", result.ID, result.Status)
+			}
 		}
 		start = end
 	}
@@ -140,6 +145,7 @@ func runTestGroup(ctx context.Context, root, projectLock *os.File, scope buildSc
 		report := filepath.Join(temp, goal)
 		observeErr := observeTestResult(report, r)
 		readTestRunPaths(report, r)
+		readTestLogTail(r)
 		if observeErr != nil && err == nil {
 			err = observeErr
 		}
@@ -243,6 +249,9 @@ func prepareTestRun(ctx context.Context, report, parent string) (string, error) 
 			return "", fmt.Errorf("stage input %q -> %q: %w", input.Source, input.Target, err)
 		}
 	}
+	if err := stageSimulationCommands(ctx, run, spec.Sim); err != nil {
+		return "", fmt.Errorf("simulation commands: %w", err)
+	}
 	return path, ctx.Err()
 }
 
@@ -287,6 +296,47 @@ func copyTestInput(ctx context.Context, run string, input config.Input) error {
 		return err
 	}
 	_, err = io.Copy(dst, &contextFileReader{ctx: ctx, file: src})
+	closeErr := dst.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(target)
+	}
+	return err
+}
+
+// An explicit .sim file is per-test input. Read and materialize it during the
+// input phase so an unreadable or disappearing source is an input failure,
+// not an unexplained gap between input completion and simulation start.
+func stageSimulationCommands(ctx context.Context, run, source string) error {
+	if source == "" {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	src, err := os.OpenFile(source, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	info, err := src.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("source must be a regular file")
+	}
+	target := filepath.Join(run, "commands")
+	dst, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(dst, &contextFileReader{ctx: ctx, file: src})
+	if err == nil {
+		_, err = io.WriteString(dst, "\nquit\n")
+	}
 	closeErr := dst.Close()
 	if err == nil {
 		err = closeErr

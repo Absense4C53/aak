@@ -174,7 +174,7 @@ expect 1 'simulation commands:' --timeout 8s sim
 test ! -s trace
 mv tests/saved.sim tests/first.sim
 
-AAK_CASE=timer expect 1 'simulation timed out (SIM_TIMEOUT=.5s' --timeout 10s test nested/second
+AAK_CASE=timer expect 1 'exit status 124; whether SIM_TIMEOUT=.5s' --timeout 10s test nested/second
 grep -Fq ACT_TEST_PASS case.err
 test "$(grep -c '^aak: test failed:' case.err)" -eq 1
 grep -Fq ACT_TEST_PASS "$(failed_log)"

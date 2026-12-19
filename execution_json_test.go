@@ -168,3 +168,20 @@ func TestExecutionJSONWriteFailureOverridesCommandExit(t *testing.T) {
 		t.Fatalf("output failure returned %d, diagnostic %s", code, &diag)
 	}
 }
+
+func TestExecutionJSONEmptySelectionIsInvalidSelection(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "aak.toml"), "schema_version = 1\n", 0600)
+	for _, option := range []string{"--design=", "--profile="} {
+		var out, diag bytes.Buffer
+		args := []string{option, "--json", "--project-dir", root, "sim"}
+		if code := run(args, nil, &out, &diag); code != 2 {
+			t.Fatalf("%s: exit %d, stderr %s", option, code, &diag)
+		}
+		document := decodeExecutionDocument(t, out.Bytes())
+		if document.Status != commandInvalid || document.Error == nil || document.Error.Code != codeInvalidSelection ||
+			len(document.Tests) != 0 {
+			t.Fatalf("%s: unexpected result %+v", option, document)
+		}
+	}
+}

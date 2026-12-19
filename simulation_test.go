@@ -42,6 +42,10 @@ case "$MODE" in
 	error) pass; printf 'mock failure\n' >&2; exit 7 ;;
 	timer) pass; sleep 5 ;;
 	stubborn) trap '' TERM; pass; exec sleep 15 ;;
+	self124) pass; exit 124 ;;
+	selfkill) pass; kill -KILL $$ ;;
+	term0) trap 'exit 0' TERM; pass; sleep 5 & wait ;;
+	term7) trap 'exit 7' TERM; pass; sleep 5 & wait ;;
 	held)
 		pass
 		sh -c 'trap "" TERM; echo "$$" > "$READY"; exec sleep 15' &
@@ -94,8 +98,12 @@ esac
 		{"long", "16384", "", 12026},
 		{"assert", "16384", "simulation reported an error", 12048},
 		{"error", "128", "exit status 7", 38},
-		{"timer", "128", "simulation timed out", 25},
-		{"stubborn", "128", "simulator killed", 25},
+		{"timer", "128", "exit status 124; whether SIM_TIMEOUT=", 25},
+		{"stubborn", "128", "exit status 137; whether SIM_TIMEOUT=", 25},
+		{"self124", "128", "exit status 124; whether SIM_TIMEOUT=", 25},
+		{"selfkill", "128", "killed by SIGKILL; whether SIM_TIMEOUT=", 25},
+		{"term0", "128", "exit status 124; whether SIM_TIMEOUT=", 25},
+		{"term7", "128", "exit status 124; whether SIM_TIMEOUT=", 25},
 		{"held", "128", "output drain timed out", 25},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -148,12 +156,13 @@ sim_timeout = "0.2s"
 			t.Fatal(err)
 		}
 		badOut, badErr := bad.CombinedOutput()
+		goodErr := good.Wait()
 		goodLogs, globErr := filepath.Glob(filepath.Join(project, "build/aak-toml/main/fast/*/tests/main_test/run.*/sim.log"))
 		if globErr != nil || len(goodLogs) != 1 {
 			t.Fatalf("parallel pass logs: %v, %v", goodLogs, globErr)
 		}
-		if err := good.Wait(); err != nil || goodOut.String() != "main_test: PASS (log: "+goodLogs[0]+")\n" {
-			t.Fatalf("parallel pass: %v, %s", err, &goodOut)
+		if goodErr != nil || goodOut.String() != "main_test: PASS (log: "+goodLogs[0]+")\n" {
+			t.Fatalf("parallel pass: %v, %s", goodErr, &goodOut)
 		}
 		if badErr == nil || !bytes.Contains(badOut, []byte("log size limit exceeded (64 bytes)")) {
 			t.Fatalf("parallel failure: %v, %s", badErr, badOut)
@@ -173,7 +182,7 @@ sim_timeout = "0.2s"
 
 	for _, name := range []string{"deadline", "cancel"} {
 		t.Run(name, func(t *testing.T) {
-			project := newProject(t, "project-"+name, "0")
+			project := newProject(t, "project-"+name, "5s")
 			ready := filepath.Join(root, "ready-"+name)
 			if name == "deadline" {
 				out, err := makeCommand(t, project, "block", "128", ready, "--timeout=1s").CombinedOutput()

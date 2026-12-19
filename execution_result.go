@@ -48,6 +48,7 @@ const (
 type testResult struct {
 	ID, Design, Profile string
 	RunDir, LogPath     string
+	LogTail             []byte
 	Status              testStatus
 	Error               *resultError
 }
@@ -122,6 +123,23 @@ func publishPrivateRecord(path string, data []byte) error {
 }
 
 func recordPhaseStart(report, phase string) error {
+	evidence := readTestEvidence(report)
+	if evidence.invalid != nil {
+		return evidence.invalid
+	}
+	switch phase {
+	case phaseInput:
+		if evidence.any() {
+			return errors.New("input phase cannot start after execution evidence exists")
+		}
+	case phaseSimulation:
+		if !evidence.inputStarted || !evidence.inputDone || evidence.input.Status != testPassed ||
+			evidence.simulationStarted || evidence.simulationDone {
+			return errors.New("simulation phase requires a completed successful input phase")
+		}
+	default:
+		return fmt.Errorf("unknown execution phase %q", phase)
+	}
 	path := phaseStartPath(report, phase)
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
@@ -139,6 +157,35 @@ func recordPhaseResult(report, phase string, outcome phaseOutcome) error {
 	}
 	if outcome.Error != nil && strings.TrimSpace(outcome.Error.Code) == "" {
 		return errors.New("terminal test error requires a code")
+	}
+	evidence := readTestEvidence(report)
+	if evidence.invalid != nil {
+		return evidence.invalid
+	}
+	switch phase {
+	case phaseInput:
+		if !evidence.inputStarted || evidence.inputDone || evidence.simulationStarted || evidence.simulationDone {
+			return errors.New("input result requires input start without later evidence")
+		}
+		evidence.inputDone, evidence.input = true, outcome
+	case phaseSimulation:
+		if !evidence.inputStarted || !evidence.inputDone || evidence.input.Status != testPassed ||
+			!evidence.simulationStarted || evidence.simulationDone {
+			return errors.New("simulation result requires successful input and simulation start evidence")
+		}
+		evidence.simulationDone, evidence.simulation = true, outcome
+	default:
+		return fmt.Errorf("unknown execution phase %q", phase)
+	}
+	// A phase terminal is published only if the same validator used by final
+	// aggregation accepts its resulting prefix. Final success has no shortcut.
+	status, resultErr := evidence.classify()
+	if phase == phaseInput && outcome.Status == testPassed {
+		if status != testIncomplete || resultErr == nil || resultErr.Code != codeMissingResult {
+			return errors.New("successful input result is not a valid incomplete prefix")
+		}
+	} else if status != outcome.Status || (outcome.Status == testPassed) != (resultErr == nil) {
+		return errors.New("phase result contradicts existing execution evidence")
 	}
 	data, err := json.Marshal(outcome)
 	if err != nil {
@@ -169,8 +216,11 @@ func readPhaseResult(report, phase string) (phaseOutcome, bool, error) {
 }
 
 func phaseStarted(report, phase string) (bool, error) {
-	_, err := os.Lstat(phaseStartPath(report, phase))
+	info, err := os.Lstat(phaseStartPath(report, phase))
 	if err == nil {
+		if !info.Mode().IsRegular() {
+			return false, fmt.Errorf("%s start record is not a regular file", phase)
+		}
 		return true, nil
 	}
 	if errors.Is(err, os.ErrNotExist) {
@@ -183,48 +233,89 @@ func missingResultError() *resultError {
 	return &resultError{Code: codeMissingResult, Message: "test attempt has no terminal result"}
 }
 
+type testEvidence struct {
+	inputStarted, simulationStarted bool
+	inputDone, simulationDone       bool
+	input, simulation               phaseOutcome
+	invalid                         error
+}
+
+func readTestEvidence(report string) testEvidence {
+	var evidence testEvidence
+	var err error
+	evidence.inputStarted, err = phaseStarted(report, phaseInput)
+	if err != nil {
+		evidence.invalid = err
+	}
+	evidence.simulationStarted, err = phaseStarted(report, phaseSimulation)
+	if err != nil && evidence.invalid == nil {
+		evidence.invalid = err
+	}
+	evidence.input, evidence.inputDone, err = readPhaseResult(report, phaseInput)
+	if err != nil && evidence.invalid == nil {
+		evidence.invalid = err
+	}
+	evidence.simulation, evidence.simulationDone, err = readPhaseResult(report, phaseSimulation)
+	if err != nil && evidence.invalid == nil {
+		evidence.invalid = err
+	}
+	return evidence
+}
+
+func (evidence testEvidence) any() bool {
+	return evidence.inputStarted || evidence.simulationStarted || evidence.inputDone ||
+		evidence.simulationDone || evidence.invalid != nil
+}
+
+func invalidResult(err error) (testStatus, *resultError) {
+	return testIncomplete, &resultError{Code: codeInvalidResult, Message: err.Error()}
+}
+
+// classify is the single interpretation of the phase record chain. Missing
+// prerequisites or contradictory later phases never count as a terminal test
+// outcome, including success.
+func (evidence testEvidence) classify() (testStatus, *resultError) {
+	if evidence.invalid != nil {
+		return invalidResult(evidence.invalid)
+	}
+	if !evidence.inputStarted {
+		if evidence.inputDone || evidence.simulationStarted || evidence.simulationDone {
+			return invalidResult(errors.New("execution evidence exists without an input start"))
+		}
+		return testNotRun, nil
+	}
+	if !evidence.inputDone {
+		if evidence.simulationStarted || evidence.simulationDone {
+			return invalidResult(errors.New("simulation evidence exists without an input result"))
+		}
+		return testIncomplete, missingResultError()
+	}
+	if evidence.input.Status == testPassed {
+		if !evidence.simulationStarted {
+			if evidence.simulationDone {
+				return invalidResult(errors.New("simulation result exists without a simulation start"))
+			}
+			return testIncomplete, missingResultError()
+		}
+		if !evidence.simulationDone {
+			return testIncomplete, missingResultError()
+		}
+		return evidence.simulation.Status, evidence.simulation.Error
+	}
+	if evidence.simulationStarted || evidence.simulationDone {
+		return invalidResult(errors.New("simulation evidence contradicts a failed input phase"))
+	}
+	return evidence.input.Status, evidence.input.Error
+}
+
 // observeTestResult builds one test's public-internal disposition from facts
 // written at the phase that owns them. Log existence is deliberately not part
 // of this decision.
 func observeTestResult(report string, result *testResult) error {
-	result.Status = testNotRun
-	result.Error = nil
-
-	inputStarted, err := phaseStarted(report, phaseInput)
-	if err != nil {
-		result.Status, result.Error = testIncomplete, &resultError{Code: codeInvalidResult, Message: err.Error()}
-		return err
-	}
-	simulationStarted, err := phaseStarted(report, phaseSimulation)
-	if err != nil {
-		result.Status, result.Error = testIncomplete, &resultError{Code: codeInvalidResult, Message: err.Error()}
-		return err
-	}
-	input, inputDone, err := readPhaseResult(report, phaseInput)
-	if err != nil {
-		result.Status, result.Error = testIncomplete, &resultError{Code: codeInvalidResult, Message: err.Error()}
-		return err
-	}
-	if inputDone {
-		switch input.Status {
-		case testFailed, testCancelled:
-			result.Status, result.Error = input.Status, input.Error
-			return nil
-		case testPassed:
-			// The simulation phase, if entered, owns the final disposition.
-		}
-	}
-	simulation, simulationDone, err := readPhaseResult(report, phaseSimulation)
-	if err != nil {
-		result.Status, result.Error = testIncomplete, &resultError{Code: codeInvalidResult, Message: err.Error()}
-		return err
-	}
-	if simulationDone {
-		result.Status, result.Error = simulation.Status, simulation.Error
-		return nil
-	}
-	if inputStarted || simulationStarted {
-		result.Status, result.Error = testIncomplete, missingResultError()
+	status, resultErr := readTestEvidence(report).classify()
+	result.Status, result.Error = status, resultErr
+	if resultErr != nil && resultErr.Code == codeInvalidResult {
+		return errors.New(resultErr.Message)
 	}
 	return nil
 }
@@ -242,6 +333,17 @@ func readTestRunPaths(report string, result *testResult) {
 	}
 }
 
+func readTestLogTail(result *testResult) {
+	result.LogTail = nil
+	if result.LogPath == "" || result.Status == testPassed || result.Status == testNotRun {
+		return
+	}
+	tail, err := readDiagnosticTail(result.LogPath, diagnosticBytes)
+	if err == nil {
+		result.LogTail = tail
+	}
+}
+
 func hasFailedTest(tests []testResult) bool {
 	for _, test := range tests {
 		if test.Status == testFailed {
@@ -251,16 +353,7 @@ func hasFailedTest(tests []testResult) bool {
 	return false
 }
 
-func hasCancelledTest(tests []testResult) bool {
-	for _, test := range tests {
-		if test.Status == testCancelled {
-			return true
-		}
-	}
-	return false
-}
-
-func finishCommandResult(ctx context.Context, tests []testResult, executionErr error) *commandResult {
+func finishCommandResult(tests []testResult, executionErr error) *commandResult {
 	result := &commandResult{Tests: tests, Status: commandSucceeded}
 	if executionErr != nil {
 		result.Status = commandFailed
@@ -269,15 +362,9 @@ func finishCommandResult(ctx context.Context, tests []testResult, executionErr e
 		if !hasFailedTest(tests) {
 			code := codeControlFailed
 			message := executionErr.Error()
-			// Use the command's cancellation cause for a cancelled attempt.
-			// A failure before any attempt (for example while locking) must
-			// retain its own diagnostic, including the offending path.
-			if ctxErr := ctx.Err(); ctxErr != nil && hasCancelledTest(tests) {
-				message = ctxErr.Error()
-			}
-			if errors.Is(executionErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			if errors.Is(executionErr, context.DeadlineExceeded) {
 				code = codeDeadlineExceeded
-			} else if errors.Is(executionErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			} else if errors.Is(executionErr, context.Canceled) {
 				code = codeCancelled
 			}
 			result.Error = &resultError{Code: code, Message: message}

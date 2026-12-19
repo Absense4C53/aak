@@ -46,12 +46,16 @@ func TestExecutionOutputFailureHasOneBoundedTail(t *testing.T) {
 	end := "ACT-RAW-FAILURE\n"
 	data := begin + strings.Repeat("x", diagnosticBytes) + end
 	logPath := writeDiagnosticTestLog(t, data)
+	tail, err := readDiagnosticTail(logPath, diagnosticBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
 	result := &commandResult{
 		Status: commandFailed,
 		Tests: []testResult{{
 			ID: "failing", Design: "main", Profile: "default", Status: testFailed,
 			Error:   &resultError{Code: codeSimulationFailed, Message: "simulation reported an error"},
-			LogPath: logPath,
+			LogPath: logPath, LogTail: tail,
 		}},
 	}
 	_, stderr := renderTestResult(result)
@@ -107,12 +111,16 @@ func TestExecutionOutputNoLogDoesNotInventOne(t *testing.T) {
 
 func TestExecutionOutputDistinguishesCommandCancellationAndIncomplete(t *testing.T) {
 	logPath := writeDiagnosticTestLog(t, "partial simulator output\n")
+	tail, err := readDiagnosticTail(logPath, diagnosticBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
 	result := &commandResult{
 		Status: commandFailed,
 		Error:  &resultError{Code: codeDeadlineExceeded, Message: "context deadline exceeded"},
 		Tests: []testResult{
 			{ID: "running", Design: "main", Profile: "default", Status: testCancelled,
-				Error: &resultError{Code: codeCancelled, Message: "context canceled"}, LogPath: logPath},
+				Error: &resultError{Code: codeCancelled, Message: "context canceled"}, LogPath: logPath, LogTail: tail},
 			{ID: "later", Design: "main", Profile: "default", Status: testNotRun},
 			{ID: "unknown", Design: "main", Profile: "default", Status: testIncomplete,
 				Error: &resultError{Code: codeMissingResult, Message: "test attempt has no terminal result"}},
@@ -132,5 +140,21 @@ func TestExecutionOutputDistinguishesCommandCancellationAndIncomplete(t *testing
 	}
 	if strings.Count(stderr, "partial simulator output") != 1 {
 		t.Fatalf("cancelled log was not shown exactly once:\n%s", stderr)
+	}
+}
+
+func TestExecutionOutputUsesTailCollectedBeforeLogRemoval(t *testing.T) {
+	logPath := writeDiagnosticTestLog(t, "failure retained before cleanup\n")
+	result := testResult{
+		ID: "gone", Design: "main", Profile: "default", Status: testFailed,
+		Error: &resultError{Code: codeSimulationFailed, Message: "simulation failed"}, LogPath: logPath,
+	}
+	readTestLogTail(&result)
+	if err := os.Remove(logPath); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr := renderTestResult(&commandResult{Status: commandFailed, Tests: []testResult{result}})
+	if !strings.Contains(stderr, "failure retained before cleanup") {
+		t.Fatalf("collected tail depended on the removed log: %s", stderr)
 	}
 }

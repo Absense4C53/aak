@@ -242,9 +242,11 @@ export ACT_PATH="$$work:$(map_path)"$(call quote,$(project_path)); \
 		fi; \
 		printf 'string_tablex level.types.chp "%s"\n' "$$harness" >> sim.conf; \
 	fi; \
-	{ if test -n "$$commands"; then cat -- "$$commands"; \
-	  elif test "$$model" = prs; then printf '%s\n' 'mode reset' 'set Reset 1' cycle 'mode run' 'set Reset 0' cycle; \
-	  else printf '%s\n' exit-on-warn cycle; fi; printf '\nquit\n'; } > commands
+	if test ! -e commands; then \
+		{ if test -n "$$commands"; then cat -- "$$commands"; \
+		  elif test "$$model" = prs; then printf '%s\n' 'mode reset' 'set Reset 1' cycle 'mode run' 'set Reset 0' cycle; \
+		  else printf '%s\n' exit-on-warn cycle; fi; printf '\nquit\n'; } > commands; \
+	fi
 endef
 simulate = $(call run_act,sim.conf,$(1)) actsim $(ACT_FLAGS) $(2) -Wlang_subst:on \
 	$(if $(filter $@,$(prs_goals)),-ref=$(PRS_REFINE)) "$$input" "$$top" < commands

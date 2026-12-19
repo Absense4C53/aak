@@ -64,6 +64,13 @@ func main() {
 }
 
 func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
+	// Writes to a closed stdout/stderr pipe must return EPIPE so supervision
+	// and result-output errors follow their normal paths. Notify (rather than
+	// Ignore) keeps children's default SIGPIPE behaviour across exec.
+	pipeSignals := make(chan os.Signal, 1)
+	signal.Notify(pipeSignals, syscall.SIGPIPE)
+	defer signal.Stop(pipeSignals)
+
 	flags := flag.NewFlagSet("aak", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() {}
@@ -91,10 +98,6 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 			emptySelection = emptySelection || f.Value.String() == ""
 		}
 	})
-	if emptySelection {
-		fmt.Fprintln(stderr, "aak: --design and --profile require nonempty names")
-		return 2
-	}
 	if *deadline < 0 || *logLimit <= 0 {
 		fmt.Fprintln(stderr, "aak: --timeout must be nonnegative and --sim-log-limit must be positive")
 		return 2
@@ -120,6 +123,14 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 			}
 		}
 		return exit
+	}
+	if emptySelection {
+		if executionCommand {
+			return finishExecution(commandResultError(commandInvalid, codeInvalidSelection,
+				"--design and --profile require nonempty names"), 2)
+		}
+		fmt.Fprintln(stderr, "aak: --design and --profile require nonempty names")
+		return 2
 	}
 	switch command {
 	case "help":
@@ -205,7 +216,7 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 	// deadline before acquiring any locks or starting Make.
 	if err := ctx.Err(); err != nil {
 		if executionCommand {
-			return finishExecution(finishCommandResult(ctx, initialTestResults(tests), err), 1)
+			return finishExecution(finishCommandResult(initialTestResults(tests), err), 1)
 		}
 		fmt.Fprintf(stderr, "aak: %s failed: %v\n", goal, err)
 		return 1

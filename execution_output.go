@@ -46,41 +46,49 @@ func renderExecutionDiagnostics(stderr io.Writer, result *commandResult) {
 			continue
 		}
 		seenLogs[test.LogPath] = true
-		_ = writeDiagnosticTail(stderr, test.LogPath, diagnosticBytes)
+		if len(test.LogTail) > 0 {
+			_, _ = stderr.Write(test.LogTail)
+			_, _ = io.WriteString(stderr, "\n")
+		}
 	}
 }
 
-// writeDiagnosticTail reads at most limit bytes from the end of an existing
-// log. It never buffers the whole file.
-func writeDiagnosticTail(dst io.Writer, path string, limit int64) error {
+// readDiagnosticTail reads at most limit bytes from the end of an existing
+// log. Callers collect this while the project lock still protects the file.
+func readDiagnosticTail(path string, limit int64) ([]byte, error) {
 	if limit <= 0 {
-		return nil
+		return nil, nil
 	}
 	log, err := os.Open(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer log.Close()
 	info, err := log.Stat()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !info.Mode().IsRegular() || info.Size() == 0 {
-		return nil
+		return nil, nil
 	}
 	offset := info.Size() - limit
 	if offset < 0 {
 		offset = 0
 	}
 	if _, err := log.Seek(offset, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return io.ReadAll(io.LimitReader(log, limit))
+}
+
+func writeDiagnosticTail(dst io.Writer, path string, limit int64) error {
+	tail, err := readDiagnosticTail(path, limit)
+	if err != nil || len(tail) == 0 {
 		return err
 	}
-	written, err := io.Copy(dst, io.LimitReader(log, limit))
-	if err != nil {
+	if _, err := dst.Write(tail); err != nil {
 		return err
 	}
-	if written > 0 {
-		_, err = fmt.Fprintln(dst)
-	}
+	_, err = io.WriteString(dst, "\n")
 	return err
 }

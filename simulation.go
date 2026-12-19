@@ -47,6 +47,12 @@ func runSimulation(args []string, report string) int {
 		}
 		if writeErr := recordPhaseResult(report, phaseSimulation, outcome); writeErr != nil {
 			fmt.Fprintf(os.Stderr, "aak: record simulation result: %v\n", writeErr)
+			// The terminal record remains untrusted and the CLI will classify
+			// this attempt as incomplete. Preserve the actual tool failure for
+			// the human, without printing the log tail a second time.
+			if err != nil {
+				writeSimulationFailure(err)
+			}
 			return 1
 		}
 	}
@@ -54,6 +60,17 @@ func runSimulation(args []string, report string) int {
 		return 1
 	}
 	return 0
+}
+
+func writeSimulationFailure(err error) {
+	path, pathErr := filepath.Abs("sim.log")
+	if pathErr == nil {
+		if info, statErr := os.Lstat(path); statErr == nil && info.Mode().IsRegular() {
+			fmt.Fprintf(os.Stderr, "aak: %v (log: %s)\n", err, path)
+			return
+		}
+	}
+	fmt.Fprintf(os.Stderr, "aak: %v\n", err)
 }
 
 func captureSimulation(args []string, diagnose bool) (string, error) {
@@ -94,13 +111,24 @@ func captureSimulation(args []string, diagnose bool) (string, error) {
 	case errors.Is(err, errLogLimit):
 		code = codeLogLimitExceeded
 		err = fmt.Errorf("%w (%d bytes)", err, limit)
-	case errors.As(err, &exitErr) && exitErr.ExitCode() == 124:
-		code = codeSimulationTimeout
-		err = fmt.Errorf("simulation timed out (SIM_TIMEOUT=%s, %v)", args[1], err)
-	case errors.As(err, &exitErr) && exitErr.ExitCode() == 137:
-		err = fmt.Errorf("simulator killed (SIGKILL, possibly after SIM_TIMEOUT=%s)", args[1])
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		code = codeCancelled
+	case errors.As(err, &exitErr):
+		// GNU timeout returns 124 for its own timer, but also returns the
+		// command's status unchanged for a voluntary exit 124. Its normal
+		// exit 137 and a tool killed by SIGKILL have different wait states,
+		// but neither state proves the original simulation limit expired.
+		// Do not derive a more specific cause than the observed status.
+		switch exitErr.ExitCode() {
+		case 124:
+			err = fmt.Errorf("simulation failed (exit status 124; whether SIM_TIMEOUT=%s expired cannot be determined reliably)", args[1])
+		case 137:
+			err = fmt.Errorf("simulation failed (exit status 137; whether SIM_TIMEOUT=%s killed the simulator cannot be determined reliably)", args[1])
+		case -1:
+			if status, ok := exitErr.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() && status.Signal() == syscall.SIGKILL {
+				err = fmt.Errorf("simulation failed (killed by SIGKILL; whether SIM_TIMEOUT=%s expired cannot be determined reliably)", args[1])
+			}
+		}
 	}
 	if diagnose {
 		fmt.Fprintf(os.Stderr, "aak: %v (log: %s)\n", err, path)

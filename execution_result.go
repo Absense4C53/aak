@@ -357,17 +357,16 @@ func finishCommandResult(tests []testResult, executionErr error) *commandResult 
 	result := &commandResult{Tests: tests, Status: commandSucceeded}
 	if executionErr != nil {
 		result.Status = commandFailed
-		// A failed test already explains why execution stopped. Cancellation
-		// needs a command-level error even when it cancelled a running attempt.
-		if !hasFailedTest(tests) {
-			code := codeControlFailed
-			message := executionErr.Error()
-			if errors.Is(executionErr, context.DeadlineExceeded) {
-				code = codeDeadlineExceeded
-			} else if errors.Is(executionErr, context.Canceled) {
-				code = codeCancelled
-			}
-			result.Error = &resultError{Code: code, Message: message}
+		code := codeControlFailed
+		if errors.Is(executionErr, context.DeadlineExceeded) {
+			code = codeDeadlineExceeded
+		} else if errors.Is(executionErr, context.Canceled) {
+			code = codeCancelled
+		}
+		// A failed attempt can explain an ordinary backend failure. An
+		// observed command interruption is a separate fact.
+		if code != codeControlFailed || !hasFailedTest(tests) {
+			result.Error = &resultError{Code: code, Message: executionErr.Error()}
 		}
 	}
 	for _, test := range tests {

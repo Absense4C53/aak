@@ -577,31 +577,36 @@ source = "tests/third.act"
 	})
 
 	t.Run("cancel", func(t *testing.T) {
-		project := newJSONTestProject(t, root, "cancel", "5s")
+		project := newJSONTestProject(t, root, "cancel", "0")
 		ready := filepath.Join(root, "ready-cancel")
 		release := filepath.Join(root, "release-cancel")
-		cmd := exec.Command(binary, "--json", "--timeout", "8s", "--project-dir", project, "test", "second")
+		cmd := exec.Command(binary, "--json", "--timeout", "8s", "--project-dir", project, "test", "--all")
 		cmd.Env = executionTestEnv(root, act, "hold", ready, release)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &stdout, &stderr
 		wait := startTestCLI(t, cmd)
-		if _, err := waitForFile(ready); err != nil {
+		if _, err := waitForFile(ready + ".pid"); err != nil {
 			t.Fatal(err)
 		}
 		if err := cmd.Process.Signal(os.Interrupt); err != nil {
 			t.Fatal(err)
 		}
-		waitErr := wait()
-		if waitErr == nil {
-			t.Fatal("cancelled command succeeded")
+		var exit *exec.ExitError
+		if waitErr := wait(); !errors.As(waitErr, &exit) || exit.ExitCode() != 1 {
+			t.Fatalf("expected exit 1: %v", waitErr)
 		}
+		assertStopped(t, ready+".pid")
 		document := decodeExecutionDocument(t, stdout.Bytes())
 		if document.Status != commandFailed || document.Error == nil || document.Error.Code != codeCancelled ||
-			len(document.Tests) != 1 || document.Tests[0].Status != testCancelled {
+			len(document.Tests) != 2 || document.Tests[0].Status != testPassed {
 			t.Fatalf("unexpected cancel result: %+v, stderr %s", document, &stderr)
 		}
-		if !strings.Contains(stderr.String(), "aak: test command failed:") ||
-			!strings.Contains(stderr.String(), "aak: test cancelled:") {
+		second := document.Tests[1]
+		if second.Status != testFailed && second.Status != testCancelled && second.Status != testIncomplete {
+			t.Fatalf("unexpected interrupted test: %+v", second)
+		}
+		if !strings.Contains(stderr.String(), "aak: test command failed: context canceled") ||
+			!strings.Contains(stderr.String(), "aak: test "+string(second.Status)+": second ") {
 			t.Fatalf("cancel diagnostics lost distinction: %s", &stderr)
 		}
 	})

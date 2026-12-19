@@ -356,14 +356,16 @@ written to standard error.
 
 ### Simulations, logs and limits
 
-Each test runs in a new directory under the combination's build tree. The
-simulator's standard output and error are combined into `sim.log` in that run
-directory. On failure AAK reports the failed, cancelled or incomplete test,
-Design, Profile, reason, and the actual `sim.log` path when one exists. A
-failed attempt with a log includes up to the last 4096 bytes of simulator
-output once. Failures without a simulator log, such as input or build
-failures, do not invent one. Raw GNU Make and toolchain diagnostics remain
-visible separately.
+Each test runs in a new directory under the combination's build tree. AAK
+saves the simulator output it captures from stdout and stderr in `sim.log`,
+within the configured size and output drain limits. On failure AAK reports the
+failed, cancelled or incomplete test, Design, Profile, observed error, and the
+actual `sim.log` path when one exists. The diagnostic includes up to the last
+4096 captured bytes once per log. Raw GNU Make and toolchain diagnostics remain
+visible separately. Capture may be partial, the log may later be removed, and
+the tail may omit the cause. The log limit applies to captured `sim.log` files.
+Files written directly by tools and accumulated runs have their own disk
+footprint. Use the execution result to determine the outcome.
 
 An explicit `.sim` command file is read and staged during the input phase.
 An unreadable or disappearing command source is therefore an input failure,
@@ -388,11 +390,10 @@ alone as proof that the original simulation limit expired: a command can
 voluntarily return the same status, and GNU `timeout` also handles other
 termination signals through the same cleanup path. The current backend
 therefore reports such simulation terminations as `simulation-failed` unless
-a separately established cause such as command cancellation, the overall
-deadline, log limit or output failure applies. It may mention the configured
-timer and the uncertainty in the human message, without presenting expiry as
-a fact. The simulation limit and the overall command deadline remain separate
-mechanisms.
+the simulation helper has evidence of a more specific outcome, such as a log
+limit violation or cancellation it observed locally. The diagnostic may mention
+the configured timer and uncertainty about expiry. The simulation limit and
+the overall command deadline remain separate mechanisms.
 
 The CLI supervises each Make invocation as a Linux process group. Cancellation
 or a command deadline sends TERM, allows a bounded shutdown, then sends KILL and
@@ -400,17 +401,12 @@ reaps remaining group members. A simulator timeout or log overflow stops the
 simulator through the timer and remaining group members are collected when Make
 exits. Output draining is bounded; an open pipe or a slow output receiver can
 cause a drain timeout. A process that deliberately leaves the process group
-(for example with `setsid`) may survive. The log limit applies to each captured
-`sim.log`; build products and accumulated run directories have their own disk
-footprint.
+(for example with `setsid`) may survive.
 
-Supervision keeps a process exit observed before it sends any termination
-signal distinct from exit status observed after its own TERM or KILL. A later
-cancellation or cleanup event does not replace an already observed failure.
-Conversely, an exit status that appears only after supervision terminates the
-process is not reported as an independent tool failure. When those events
-arrive together and their order cannot be established, AAK uses the
-conservative cause rather than claiming a precise chronology.
+Each supervisor can distinguish exits it observes before its own intervention
+from statuses collected during cleanup. Diagnostics report observed tool
+errors and supervision events. Concurrent secondary errors and their exact
+ordering across processes may be unavailable.
 
 ### ACT configuration
 
@@ -532,8 +528,8 @@ The top-level fields are:
 | `version` | Required integer, initially `1`. |
 | `kind` | Required string, `"execution"`. |
 | `command` | Required string: `"sim"`, `"sim-prs"` or `"test"`. |
-| `status` | Required: `"succeeded"`, `"failed"` or `"invalid"`. |
-| `error` | Optional command error with required string fields `code` and `message`. Required for `invalid`; absent for `succeeded`. A failed command omits it when a non-passing test already explains the failure. A control failure after passing tests has its own command error. |
+| `status` | Required. `succeeded` means the whole operation completed successfully. `failed` means it failed or success could not be confirmed. `invalid` means the request was invalid. |
+| `error` | Optional command error with required string fields `code` and `message`. Required for `invalid` and absent for `succeeded`. A confirmed command cancellation or deadline is reported even alongside failed tests. An ordinary backend failure may be represented by the failed test alone. A control failure after passing tests has its own command error. |
 | `tests` | Required array. All selected tests appear once in execution order for a valid execution, including `not_run` and `incomplete`. Configuration or selection failures found before a selection exists use an empty array. |
 
 Each test has required string fields `id`, `design`, `profile` and `status`.
@@ -548,17 +544,20 @@ new failure reasons can use new codes without adding statuses:
 
 | Test status | Meaning |
 | --- | --- |
-| `passed` | The simulation attempt reached a successful terminal result. It does not by itself guarantee that the whole command succeeds. |
-| `failed` | Input, simulation or its resources produced a terminal failure. Known v1 codes include `input-failed`, `simulation-failed`, `simulation-timeout` and `log-limit-exceeded`. The code `simulation-timeout` remains reserved for a backend that can reliably establish timer expiry; the current GNU timeout backend does not emit it and uses `simulation-failed` conservatively. |
-| `cancelled` | The attempt was terminated by cancellation instead of reaching a passing or failing simulation verdict. Its code is `cancelled`; the command error separately distinguishes a command deadline from cancellation. |
-| `not_run` | The selected test never started. It has no error object and is not a failed test. |
-| `incomplete` | The attempt started but has no usable terminal result. Known v1 codes are `missing-result` and `invalid-result`. |
+| `passed` | A trustworthy successful test outcome was recorded. The command can still fail during later tests or cleanup. |
+| `failed` | A trustworthy terminal failure was recorded. Its full cause and any connection to cancellation may be unknown. Known v1 codes include `input-failed`, `simulation-failed`, `simulation-timeout` and `log-limit-exceeded`. `simulation-timeout` is reserved for a backend that can establish timer expiry. The current GNU timeout backend uses `simulation-failed` for ambiguous exits. |
+| `cancelled` | The test's execution evidence supports cancellation. Its code is `cancelled`. |
+| `not_run` | AAK obtained no evidence that the test started. The test has no error object. |
+| `incomplete` | There is execution evidence without a complete, trustworthy terminal result. Known v1 codes are `missing-result` and `invalid-result`. |
 
 Command error codes in v1 include `deadline-exceeded`, `cancelled`,
 `control-failed`, `project-unavailable`, `invalid-configuration` and
-`invalid-selection`. Command and test errors are separate: a command deadline
-can coexist with a cancelled test, and a control error can coexist with
-passed tests. A test's error is not copied to the command.
+`invalid-selection`. A command error describes the problem observed by the
+top-level AAK process. Test results describe the evidence recorded for each
+attempt. For example, a top-level user cancellation and a test's
+`simulation-failed` signal exit can both describe the same run. A cancelled
+command can also contain `incomplete` tests. A later command error leaves
+trustworthy test results intact.
 
 `status` and `error.code` are the machine-readable fields. `error.message`
 is informative, may change wording, and must not be parsed to classify a
@@ -569,11 +568,12 @@ fields must be ignored. A consumer must reject an unsupported `version` and
 must not treat an unknown status as success. A truncated document is not a
 result.
 
-Exit status still determines whether the invocation itself succeeded:
-`0` is a succeeded command, `1` is a failed command and `2` is an invalid
-configuration or selection. If the JSON cannot be completely written,
-the process exits `1` rather than reporting success. Except for that output
-failure, a syntactically valid `--json` execution invocation produces a
+On a normal controlled return, `0` means the requested operation completed
+successfully and met its required success conditions. `1` means the operation
+failed or success could not be confirmed. `2` means invalid arguments,
+configuration or selection. External forced termination can bypass these
+returns. Failure to write the complete JSON also returns `1`. Except for that
+output failure, a syntactically valid `--json` execution invocation produces a
 result for configuration or selection errors, including an explicitly empty
 `--design` or `--profile` value (`invalid-selection`). Errors in CLI flag
 syntax or invocation shape still use ordinary usage diagnostics. stdout is intended

@@ -54,7 +54,20 @@ type supervisionEvent struct {
 // of output EOF, and can close its readers even if an escaped process holds a
 // writer. A simulation timer shares the outer Make process group.
 func supervise(ctx context.Context, cmd *exec.Cmd, stdout, stderr io.Writer, group bool) error {
-	return superviseDetailed(ctx, cmd, stdout, stderr, group).err
+	result := superviseDetailed(ctx, cmd, stdout, stderr, group)
+	if group {
+		return result.commandError()
+	}
+	return result.err
+}
+
+func (r supervisionResult) commandError() error {
+	// Group supervision owns the command interruption. Preserve its observation
+	// even when an earlier nonzero exit remains the primary process error.
+	if errors.Is(r.secondary, context.Canceled) || errors.Is(r.secondary, context.DeadlineExceeded) {
+		return r.secondary
+	}
+	return r.err
 }
 
 func superviseDetailed(ctx context.Context, cmd *exec.Cmd, stdout, stderr io.Writer, group bool) supervisionResult {
@@ -129,7 +142,7 @@ func superviseDetailed(ctx context.Context, cmd *exec.Cmd, stdout, stderr io.Wri
 		go copyOutput(stderr, errOut)
 	}
 
-	result, pending := waitForProcess(ctx, events, copies, &writing)
+	result, pending := waitForProcess(ctx, events, copies, &writing, time.After)
 	pid := cmd.Process.Pid
 	if group {
 		pid = -pid
@@ -200,11 +213,12 @@ func (r *supervisionResult) recordFailure(cause supervisionCause, err error) {
 // waitForProcess observes the leader and all copies in publication order.
 // Only a failure may return with outstanding results. A nonzero leader status
 // reserves the primary error for Wait, even if draining later fails.
-func waitForProcess(ctx context.Context, events <-chan supervisionEvent, copies int, writing *int32) (supervisionResult, int) {
+func waitForProcess(ctx context.Context, events <-chan supervisionEvent, copies int, writing *int32, after func(time.Duration) <-chan time.Time) (supervisionResult, int) {
 	var result supervisionResult
 	pending := copies + 1
 	var drain <-chan time.Time
 	extended := false
+wait:
 	for pending > 0 {
 		var event supervisionEvent
 		select {
@@ -218,13 +232,27 @@ func waitForProcess(ctx context.Context, events <-chan supervisionEvent, copies 
 				return result, pending
 			}
 		case <-drain:
-			if !extended && atomic.LoadInt32(writing) > 0 {
-				extended = true
-				drain = time.After(drainLimit - outputGrace)
-				continue
+			// The leader result has arrived. Collect any published copies
+			// before deciding whether the remaining drain has timed out.
+			for pending > 0 {
+				select {
+				case completed := <-events:
+					pending--
+					if completed.err != nil {
+						result.recordFailure(supervisionOutput, completed.err)
+						return result, pending
+					}
+				default:
+					if !extended && atomic.LoadInt32(writing) > 0 {
+						extended = true
+						drain = after(drainLimit - outputGrace)
+						continue wait
+					}
+					result.recordFailure(supervisionDrain, errOutputDrain)
+					return result, pending
+				}
 			}
-			result.recordFailure(supervisionDrain, errOutputDrain)
-			return result, pending
+			return result, 0
 		}
 		pending--
 		if !event.exit {
@@ -247,7 +275,7 @@ func waitForProcess(ctx context.Context, events <-chan supervisionEvent, copies 
 			return result, pending
 		default:
 		}
-		drain = time.After(outputGrace)
+		drain = after(outputGrace)
 	}
 	return result, pending
 }

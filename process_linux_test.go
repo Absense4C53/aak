@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -74,7 +75,7 @@ func TestSupervisorCompletedCopies(t *testing.T) {
 			for _, err := range tc.copies {
 				events <- supervisionEvent{err: err}
 			}
-			result, pending := waitForProcess(context.Background(), events, len(tc.copies), new(int32))
+			result, pending := waitForProcess(context.Background(), events, len(tc.copies), new(int32), time.After)
 			if !result.exitBeforeSignal || result.exitStatus != tc.status {
 				t.Fatalf("lost exit: %+v", result)
 			}
@@ -90,13 +91,47 @@ func TestSupervisorCompletedCopies(t *testing.T) {
 	}
 }
 
+func TestSupervisorCollectsPublishedCopiesAtDrainDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		copies  []error
+		want    error
+		cause   supervisionCause
+		pending int
+	}{
+		{"both published", []error{nil, nil}, nil, supervisionExited, 0},
+		{"output failure published", []error{nil, syscall.EPIPE}, syscall.EPIPE, supervisionOutput, 0},
+		{"one copy missing", []error{nil}, errOutputDrain, supervisionDrain, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := make(chan supervisionEvent, 3)
+			events <- supervisionEvent{exit: true}
+			after := func(d time.Duration) <-chan time.Time {
+				if d != outputGrace {
+					t.Fatalf("unexpected drain extension: %v", d)
+				}
+				for _, err := range tc.copies {
+					events <- supervisionEvent{err: err}
+				}
+				ready := make(chan time.Time)
+				close(ready)
+				return ready
+			}
+			result, pending := waitForProcess(context.Background(), events, 2, new(int32), after)
+			if !errors.Is(result.err, tc.want) || result.cause != tc.cause || pending != tc.pending {
+				t.Fatalf("result %+v, outstanding %d", result, pending)
+			}
+		})
+	}
+}
+
 func TestSupervisorExitAndCancellationReadyTogether(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, status := range []syscall.WaitStatus{0, 7 << 8, syscall.WaitStatus(syscall.SIGTERM), syscall.WaitStatus(syscall.SIGINT)} {
 		events := make(chan supervisionEvent, 1)
 		events <- supervisionEvent{exit: true, status: status}
-		result, _ := waitForProcess(ctx, events, 1, new(int32))
+		result, _ := waitForProcess(ctx, events, 1, new(int32), time.After)
 		if !result.exitBeforeSignal || result.exitStatus != status {
 			t.Fatalf("lost concurrent exit %#x: %+v", status, result)
 		}
@@ -107,6 +142,9 @@ func TestSupervisorExitAndCancellationReadyTogether(t *testing.T) {
 		} else if result.cause != supervisionExited || !errors.Is(result.secondary, context.Canceled) {
 			t.Fatalf("lost failure or cancellation: %+v", result)
 		}
+		if !errors.Is(result.commandError(), context.Canceled) {
+			t.Fatalf("command lost observed cancellation: %+v", result)
+		}
 	}
 }
 
@@ -116,7 +154,7 @@ func TestSupervisorCancellationDuringDrain(t *testing.T) {
 		events := make(chan supervisionEvent)
 		done := make(chan supervisionResult, 1)
 		go func() {
-			result, _ := waitForProcess(ctx, events, 2, new(int32))
+			result, _ := waitForProcess(ctx, events, 2, new(int32), time.After)
 			done <- result
 		}()
 		// The second rendezvous proves the exit was handled and draining
@@ -166,23 +204,35 @@ func (w cancelOnWrite) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Install the trap before writing. Holding stdin open keeps the shell
-// blocked until the supervisor actually sends TERM.
-func termTrap(t *testing.T) *exec.Cmd {
+func termExitChild(t *testing.T) *exec.Cmd {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	t.Cleanup(cancel)
-	cmd := exec.CommandContext(ctx, "sh", "-c", `trap 'exit 7' TERM; printf 'trigger\n'; read line`)
-	if _, err := cmd.StdinPipe(); err != nil {
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestTermExitChild$")
+	cmd.Env = append(cmd.Environ(), "AAK_TEST_TERM_EXIT_CHILD=1",
+		"GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
+	return cmd
+}
+
+func TestTermExitChild(t *testing.T) {
+	if os.Getenv("AAK_TEST_TERM_EXIT_CHILD") != "1" {
+		return
+	}
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, syscall.SIGTERM)
+	// Announce readiness only once the handler is installed. The parent's
+	// output writer triggers supervision, and only TERM can cause exit 7.
+	if _, err := os.Stdout.WriteString("trigger\n"); err != nil {
 		t.Fatal(err)
 	}
-	return cmd
+	<-term
+	os.Exit(7)
 }
 
 func TestSupervisorKeepsCancellationWhenToolExitsAfterTERM(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	result := superviseDetailed(ctx, termTrap(t), cancelOnWrite{cancel}, nil, false)
+	result := superviseDetailed(ctx, termExitChild(t), cancelOnWrite{cancel}, nil, false)
 	if !errors.Is(result.err, context.Canceled) || result.cause != supervisionContext || result.exitBeforeSignal {
 		t.Fatalf("post-TERM exit was treated as independent: %+v", result)
 	}
@@ -192,7 +242,7 @@ func TestSupervisorKeepsCancellationWhenToolExitsAfterTERM(t *testing.T) {
 }
 
 func TestSupervisorDoesNotTreatPostInterventionExitAsToolFailure(t *testing.T) {
-	result := superviseDetailed(context.Background(), termTrap(t), failingWriter{}, nil, false)
+	result := superviseDetailed(context.Background(), termExitChild(t), failingWriter{}, nil, false)
 	if !errors.Is(result.err, syscall.EPIPE) || result.cause != supervisionOutput || result.exitBeforeSignal {
 		t.Fatalf("triggering output error was replaced: %+v", result)
 	}
@@ -207,7 +257,7 @@ func TestSupervisorLogLimitBeforeExitKeepsResourceFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer log.Close()
-	cmd := termTrap(t)
+	cmd := termExitChild(t)
 	result := superviseDetailed(context.Background(), cmd, &logLimitWriter{file: log, remaining: 1}, nil, false)
 	if !errors.Is(result.err, errLogLimit) || result.cause != supervisionOutput || result.exitBeforeSignal {
 		t.Fatalf("log limit did not remain the trigger: %+v", result)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -189,9 +190,9 @@ func TestTerminalRecordIsImmutable(t *testing.T) {
 	}
 }
 
-func TestCommandResultOwnsOnlyCommandFailure(t *testing.T) {
+func TestCommandResultPreservesCommandAndTestFacts(t *testing.T) {
 	passed := testResult{ID: "a", Status: testPassed}
-	failed := testResult{ID: "b", Status: testFailed, Error: &resultError{Code: codeSimulationTimeout, Message: "timed out"}}
+	failed := testResult{ID: "b", Status: testFailed, Error: &resultError{Code: codeSimulationFailed, Message: "signal: terminated"}}
 	notRun := testResult{ID: "c", Status: testNotRun}
 
 	t.Run("item failure is not copied to the command error", func(t *testing.T) {
@@ -235,12 +236,39 @@ func TestCommandResultOwnsOnlyCommandFailure(t *testing.T) {
 		}
 	})
 
-	t.Run("a terminal test failure is not overwritten by a later deadline", func(t *testing.T) {
-		result := finishCommandResult([]testResult{failed, notRun}, context.DeadlineExceeded)
-		if result.Error != nil || result.Tests[0].Status != testFailed || result.Tests[0].Error.Code != codeSimulationTimeout {
-			t.Fatalf("later cancellation replaced the terminal failure: %+v", result)
-		}
-	})
+	for _, interruption := range []struct {
+		code string
+		err  error
+	}{
+		{codeCancelled, context.Canceled},
+		{codeDeadlineExceeded, context.DeadlineExceeded},
+	} {
+		t.Run(interruption.code+" with an observed test failure", func(t *testing.T) {
+			// A nonzero Make exit may remain primary in the supervisor even
+			// when the top-level context caused it to intervene while draining.
+			supervision := supervisionResult{err: errors.New("exit status 2"), secondary: interruption.err}
+			incomplete := testResult{ID: "d", Status: testIncomplete, Error: missingResultError()}
+			result := finishCommandResult([]testResult{passed, failed, incomplete, notRun}, supervision.commandError())
+			var machine, human bytes.Buffer
+			if err := writeExecutionJSON(&machine, "test", result); err != nil {
+				t.Fatal(err)
+			}
+			document := decodeExecutionDocument(t, machine.Bytes())
+			if document.Status != commandFailed || document.Error == nil || document.Error.Code != interruption.code ||
+				document.Tests[0].Status != testPassed || document.Tests[0].Error != nil ||
+				document.Tests[1].Status != testFailed || document.Tests[1].Error == nil ||
+				document.Tests[1].Error.Code != failed.Error.Code || document.Tests[1].Error.Message != failed.Error.Message ||
+				document.Tests[2].Status != testIncomplete || document.Tests[3].Status != testNotRun {
+				t.Fatalf("lost command interruption or test evidence: %s", &machine)
+			}
+			renderExecutionDiagnostics(&human, result)
+			if !strings.Contains(human.String(), "aak: test command failed: "+interruption.err.Error()) ||
+				!strings.Contains(human.String(), "aak: test failed: b") || !strings.Contains(human.String(), failed.Error.Message) ||
+				!strings.Contains(human.String(), "aak: test incomplete: d") {
+				t.Fatalf("lost command or test diagnostics: %s", &human)
+			}
+		})
+	}
 
 	t.Run("a determined control error is not relabelled by a later context change", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())

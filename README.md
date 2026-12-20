@@ -484,7 +484,7 @@ end
 The test source then uses `sim::file::openr(0)` and `sim::file::openr(1)` to
 read the two files. Generate or update the source files before invoking AAK;
 registration and `aak list` do not require the vector files to exist yet. See
-[tests/init-act-regression.sh](tests/init-act-regression.sh) for a complete
+[tests/init-act-regression.sh](https://github.com/Absense4C53/aak/blob/main/tests/init-act-regression.sh) for a complete
 working example that adds a Design, Profile and external-vector test to a
 generated project.
 
@@ -735,15 +735,15 @@ CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o /tmp/aak .
 /tmp/aak --version
 ~~~
 
-This build was verified with Go 1.26.11. The [module](go.mod) declares Go
+This build was verified with Go 1.26.11. The [module](https://github.com/Absense4C53/aak/blob/main/go.mod) declares Go
 1.18, which has not been verified as the minimum for building the CLI.
 The exact toolchain for the first release has yet to be selected.
 
 ## Development verification
 
-The [example/](example/) directory contains a complete ACT project. From the
+The [example/](https://github.com/Absense4C53/aak/tree/main/example/) directory contains a complete ACT project. From the
 checkout root, run `aak --project-dir example list designs` to inspect it.
-[resources.go](resources.go) embeds the five project files, including
+[resources.go](https://github.com/Absense4C53/aak/blob/main/resources.go) embeds the five project files, including
 `example/.gitignore`. The `aak init` command writes them directly into the
 new project root without the `example/` prefix. The separately embedded
 `Makefile.aak` stays internal to AAK.

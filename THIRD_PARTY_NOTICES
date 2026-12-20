@@ -1,4 +1,4 @@
-Go runtime and standard library (Go 1.26.11, linux/amd64)
+Go runtime and standard library (Go 1.26.12, linux/amd64)
 This license also applies to the encoding/json code adapted in
 github.com/BurntSushi/toml v1.6.0 (type_fields.go).
 Copyright 2010 The Go Authors.  All rights reserved.

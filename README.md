@@ -8,8 +8,8 @@ projects do not contain or maintain AAK's Make rules.
 ## Using a prebuilt binary
 
 The initial release targets Linux amd64. On Windows, use a Linux environment
-under WSL. The distribution will contain one executable, `aak`, accompanied by
-[LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES). Put the
+under WSL. The archive contains `aak`, `README.md`, [LICENSE](LICENSE) and
+[THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) in a single directory. Put the
 executable on `PATH` or invoke it by absolute path. No installation script or
 installer is provided.
 
@@ -735,9 +735,10 @@ CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o /tmp/aak .
 /tmp/aak --version
 ~~~
 
-This build was verified with Go 1.26.11. The [module](https://github.com/Absense4C53/aak/blob/main/go.mod) declares Go
-1.18, which has not been verified as the minimum for building the CLI.
-The exact toolchain for the first release has yet to be selected.
+The v0.1.0 release toolchain is Fedora's Go 1.26.12 package. The Linux amd64
+release candidate was built on Fedora Linux 44 under WSL2.
+The [module](https://github.com/Absense4C53/aak/blob/main/go.mod) declares Go
+1.18. The minimum Go version for building the CLI has not been established.
 
 ## Development verification
 
@@ -748,7 +749,8 @@ checkout root, run `aak --project-dir example list designs` to inspect it.
 new project root without the `example/` prefix. The separately embedded
 `Makefile.aak` stays internal to AAK.
 
-Development uses Go 1.26.11. The Linux tests call
+The full development verification suite (`bash tests/verify.sh`) passed on
+Fedora Linux 44 under WSL2 with Fedora's Go 1.26.12 package. The Linux tests call
 [`exec.Cmd.Environ`](https://pkg.go.dev/os/exec#Cmd.Environ), introduced in Go
 1.19, so Go 1.18 cannot compile the full test suite. The minimum toolchain
 for passing all checks has not been established.

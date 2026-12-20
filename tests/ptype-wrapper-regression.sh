@@ -12,12 +12,12 @@ export XDG_CACHE_HOME=$work/cache
 unset ACT_STD_CMDLINE ACT_PATH ACT_TECH CAD_HOME MAKEFLAGS MAKEOVERRIDES MAKEFILES
 
 mkdir src tests
-sed -n '1p' "$repo/src/main.act" > src/interface.act
-{ printf 'import "src/interface.act";\n'; tail -n +2 "$repo/src/main.act"; } > src/main.act
+sed -n '1p' "$repo/example/src/main.act" > src/interface.act
+{ printf 'import "src/interface.act";\n'; tail -n +2 "$repo/example/src/main.act"; } > src/main.act
 sed -e 's/import "aak_dut.act";/import "src\/interface.act";/' \
     -e '/int<4> received;/a\    bool observed;' \
     -e '/log("ACT_TEST_PASS")/i\        observed+; log("PTYPE_RESULT=", received);' \
-    "$repo/tests/main_prs_test.act" > tests/generic_prs_test.act
+    "$repo/example/tests/main_prs_test.act" > tests/generic_prs_test.act
 sed -e 's/import "src\/interface.act";/import "aak_dut.act";\ndefproc aak_test(bool probe) {}/' \
     -e 's/main_prs_test/collision_prs_test/' \
     tests/generic_prs_test.act > tests/collision_prs_test.act

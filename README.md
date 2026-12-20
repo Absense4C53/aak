@@ -5,25 +5,22 @@ is described by one `aak.toml` file. AAK uses GNU Make as an internal build
 backend and the installed ACT tools for compilation, synthesis and simulation;
 projects do not contain or maintain AAK's Make rules.
 
-## Requirements and building AAK
+## Using a prebuilt binary
 
-AAK targets Linux and WSL. The build host and the project machine need:
+The initial release targets Linux amd64. On Windows, use a Linux environment
+under WSL. The distribution will contain one executable, `aak`, accompanied by
+[LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES). Put the
+executable on `PATH` or invoke it by absolute path. No installation script or
+installer is provided.
 
-- GNU Make 4.3 or newer, Bash, GNU coreutils and GNU `timeout`;
+Running AAK requires no Go installation or AAK source checkout. You can run
+`aak --version`, `aak init` and `aak list designs` without Make or ACT. For ACT builds
+and simulations, provide:
+
+- GNU Make 4.3 or newer, a POSIX shell, GNU coreutils including `timeout`,
+  GNU `find`, `grep`, `sed` and `awk`;
 - an installed ACT toolchain with `adepend`, `actflat`, `actsim`, `synth2`,
-  `dflowmap` and `prs2net` as needed by the selected flow and operations;
-- Go to build AAK. The module declares Go 1.18 as a candidate minimum; the
-  development toolchain is Go 1.26.11. Compatibility with Go 1.18 has not been
-  verified.
-
-From an AAK source checkout, build an independent binary with cgo disabled:
-
-~~~sh
-CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o /tmp/aak .
-~~~
-
-Put the resulting executable on `PATH`, or invoke it by absolute path. There is
-no release installer yet.
+  `dflowmap` and `prs2net` as needed by the selected flow and operations.
 
 Point `ACT_HOME` at the absolute path of the ACT installation. AAK adds
 `$ACT_HOME/bin` to the tool search path used by its Make backend:
@@ -45,8 +42,8 @@ version and the embedded backend's SHA-256.
 Create and inspect a new project:
 
 ~~~sh
-aak --project-dir ./example init
-cd example
+aak --project-dir ./my-project init
+cd my-project
 aak doctor
 aak check
 aak synth
@@ -727,7 +724,34 @@ sim = "tests/main_prs_test.sim"
 The `sim` path is resolved from the project root; an absolute path is allowed.
 Without `sim`, AAK generates its default simulator commands as before.
 
+## Building from source
+
+From the AAK checkout on Linux amd64, build with the local Go toolchain and
+cgo disabled. This step requires Go and access to the module dependency, but
+does not invoke Make or ACT.
+
+~~~sh
+CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o /tmp/aak .
+/tmp/aak --version
+~~~
+
+This build was verified with Go 1.26.11. The [module](go.mod) declares Go
+1.18, which has not been verified as the minimum for building the CLI.
+The exact toolchain for the first release has yet to be selected.
+
 ## Development verification
+
+The [example/](example/) directory contains a complete ACT project. From the
+checkout root, run `aak --project-dir example list designs` to inspect it.
+[resources.go](resources.go) embeds the five project files, including
+`example/.gitignore`. The `aak init` command writes them directly into the
+new project root without the `example/` prefix. The separately embedded
+`Makefile.aak` stays internal to AAK.
+
+Development uses Go 1.26.11. The Linux tests call
+[`exec.Cmd.Environ`](https://pkg.go.dev/os/exec#Cmd.Environ), introduced in Go
+1.19, so Go 1.18 cannot compile the full test suite. The minimum toolchain
+for passing all checks has not been established.
 
 From the AAK checkout on Linux or WSL, point `ACT_HOME` at an installed ACT
 toolchain:
@@ -738,8 +762,9 @@ ACT_HOME=/opt/act GOTOOLCHAIN=local bash tests/verify.sh
 
 The verification script uses the local Go toolchain with the race detector
 (requiring cgo and a C compiler on the test host), `go vet`, GNU Make 4.3 or
-newer, Bash, GNU coreutils and the generic and sky130l ACT configurations under
-`ACT_HOME/conf`. The actual ACT regressions need `adepend`, `actflat`, `actsim`,
+newer, Bash, GNU coreutils, `cmp`, `flock` and the generic and sky130l ACT
+configurations under `ACT_HOME/conf`. The actual ACT regressions need
+`adepend`, `actflat`, `actsim`,
 `synth2` with its ABC backend, `dflowmap` and `prs2net`.
 
 The checks cover configuration loading and incremental builds, simulation
@@ -750,12 +775,6 @@ real ACT, ptype wrappers, Go race tests and `go vet`. Each shell regression has
 its own time and file-size limits and reports its result; `verify.sh` exits
 nonzero if any check fails.
 
-A standalone cgo-disabled build can be checked separately:
-
-~~~sh
-CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o /tmp/aak .
-~~~
-
 ## Acknowledgments
 
 This project was developed with assistance from the ChatGPT and DeepSeek families.
@@ -765,5 +784,5 @@ This project was developed with assistance from the ChatGPT and DeepSeek familie
 AAK is available under the MIT License. [MIT license text](LICENSE)
 
 The ACT toolchain and its libraries are subject to their respective upstream
-licenses. The embedded TOML parser is `github.com/BurntSushi/toml` v1.6.0; its
-license is recorded in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
+licenses. See [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) for the Go runtime,
+standard library and TOML parser notices.

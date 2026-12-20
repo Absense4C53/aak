@@ -11,10 +11,10 @@ ulimit -f 128
 unset ACT_STD_CMDLINE ACT_PATH ACT_TECH CAD_HOME MAKEFLAGS MAKEOVERRIDES MAKEFILES
 
 mkdir src tests cfg
-cp -- "$repo/tests/main_test.act" tests/
-sed '/    int<4> value;/i\    pint i; i=0;\n    *[ i < 3 -> i=i+1; ]' "$repo/src/main.act" > src/main.act
+cp -- "$repo/example/tests/main_test.act" tests/
+sed '/    int<4> value;/i\    pint i; i=0;\n    *[ i < 3 -> i=i+1; ]' "$repo/example/src/main.act" > src/main.act
 sed '/^template</i\defproc config_helper() { chp { log("AAK_CONFIG_CHP") } }\n' \
-    "$repo/tests/main_prs_test.act" | sed '/^    DUT dut;/a\    config_helper helper;' > tests/main_prs_test.act
+    "$repo/example/tests/main_prs_test.act" | sed '/^    DUT dut;/a\    config_helper helper;' > tests/main_prs_test.act
 
 cat > cfg/user.conf <<'EOF'
 int act.max_loop_iterations 1

@@ -28,7 +28,7 @@ EOF
 
 write_design() {
     local mask=$1
-    sed "s/value \^ 3/value ^ $mask/" "$repo/src/main.act" > src/leaf.act
+    sed "s/value \^ 3/value ^ $mask/" "$repo/example/src/main.act" > src/leaf.act
 }
 
 cat > tests/main_prs_test.act <<'EOF'

@@ -14,7 +14,7 @@ var backendRules []byte
 
 var backendID = fmt.Sprintf("%x", sha256.Sum256(backendRules))
 
-//go:embed .gitignore aak.toml src/main.act tests/main_test.act tests/main_prs_test.act
+//go:embed example/.gitignore example/aak.toml example/src/main.act example/tests/main_test.act example/tests/main_prs_test.act
 var templates embed.FS
 
 func releaseBackend() (string, error) {
@@ -107,7 +107,7 @@ func initProject(project string) (err error) {
 		}
 	}()
 	for _, name := range files {
-		data, err := templates.ReadFile(name)
+		data, err := templates.ReadFile("example/" + name)
 		if err != nil {
 			return err
 		}

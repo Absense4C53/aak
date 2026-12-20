@@ -12,10 +12,10 @@ export XDG_CACHE_HOME=$work/cache
 unset ACT_STD_CMDLINE ACT_PATH ACT_TECH CAD_HOME MAKEFLAGS MAKEOVERRIDES MAKEFILES
 
 mkdir src tests generated cfg
-cp "$repo/src/main.act" src/
-cp "$repo/tests/main_test.act" tests/
+cp "$repo/example/src/main.act" src/
+cp "$repo/example/tests/main_test.act" tests/
 sed '/log("ACT_TEST_PASS")/i\        log("PTYPE_RESULT=", received);' \
-    "$repo/tests/main_prs_test.act" > tests/main_prs_test.act
+    "$repo/example/tests/main_prs_test.act" > tests/main_prs_test.act
 sed 's/value \^ 3/value ^ 6/' src/main.act > src/alt.act
 sed -e 's@src/main.act@src/alt.act@' -e 's/main_test/alt_test/' \
     -e 's/received = 1,/received = 4,/' -e 's/received = 10,/received = 15,/' \

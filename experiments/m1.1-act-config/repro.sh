@@ -122,8 +122,8 @@ EOF
 (cd -- "$repo" && CGO_ENABLED=0 GOTOOLCHAIN=local go build -o "$work/aak" .)
 ulimit -f 128
 mkdir -p src tests cfg
-cp -- "$repo/tests/main_test.act" tests/
-sed '/    int<4> value;/i\    pint i; i=0;\n    *[ i < 3 -> i=i+1; ]' "$repo/src/main.act" > src/main.act
+cp -- "$repo/example/tests/main_test.act" tests/
+sed '/    int<4> value;/i\    pint i; i=0;\n    *[ i < 3 -> i=i+1; ]' "$repo/example/src/main.act" > src/main.act
 printf 'include "%s/cfg/mid.conf"\n' "$work" > cfg/entry.conf
 printf 'include "%s/cfg/leaf.conf"\n' "$work" > cfg/mid.conf
 cp -- "$experiment/fixtures/b.conf" cfg/leaf.conf

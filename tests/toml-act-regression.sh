@@ -34,7 +34,7 @@ expect_error() {
 }
 
 mkdir -p single/src
-cp "$repo/src/main.act" single/src/
+cp "$repo/example/src/main.act" single/src/
 printf 'schema_version = 1\n' > single/aak.toml
 build --project-dir single doctor
 build --project-dir single check
@@ -49,7 +49,7 @@ echo 'Real ACT verified implicit main/default and CHP synthesis'
 
 mkdir -p multi/src multi/cfg
 cd multi
-sed '/    int<4> value;/i\    pint i; i=0;\n    *[ i < 3 -> i=i+1; ]' "$repo/src/main.act" > src/main.act
+sed '/    int<4> value;/i\    pint i; i=0;\n    *[ i < 3 -> i=i+1; ]' "$repo/example/src/main.act" > src/main.act
 cat > src/pipe.act <<'EOF'
 defproc pipe(chan?(int<4>) L; chan!(int<4>) R) {
     dataflow { L ^ 3 -> R }
